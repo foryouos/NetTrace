@@ -1,0 +1,14 @@
+{
+  "id": "nettrace",
+  "name": "NetTrace 原理图透视",
+  "version": "0.0.2",
+  "description": "NetTrace 原理图链路透视：跨页追踪原理图对外接口至 SoC 的信号链路、GPIO 与 ERC 诊断。",
+  "ui": {
+    "entry": {
+      "title": "NetTrace 原理图透视",
+      "icon": "./assets/icon.svg",
+      "url": "./ui/index.html",
+      "placement": "more"
+    }
+  }
+}

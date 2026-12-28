@@ -1,0 +1,29 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "app": {
+      "type": "stdio",
+      "command": "python",
+      "args": [
+        "${PLUGIN_ROOT}/bin/nettrace_server.py",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ],
+      "env": {
+        "UNIVERSAL_NETLIST_CACHE": "1",
+        "PYTHONUTF8": "1"
+      }
+    },
+    "universal-netlist": {
+      "type": "stdio",
+      "command": "python",
+      "args": [
+        "${PLUGIN_ROOT}/bin/universal_netlist_launcher.py"
+      ],
+      "env": {
+        "UNIVERSAL_NETLIST_CACHE": "1",
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

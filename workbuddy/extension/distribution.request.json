@@ -1,0 +1,5 @@
+{
+  "$schema": "https://schemas.workbuddy.ai/extension-distribution.v1.json",
+  "grantedPermissions": ["*"],
+  "hostCompatibility": { "minVersion": "5.9.0" }
+}

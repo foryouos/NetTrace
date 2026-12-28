@@ -1,0 +1,114 @@
+# 在 WorkBuddy 中接入 NetTrace（本地侧栏扩展）
+
+本文记录把 NetTrace 接入 WorkBuddy 桌面端（实测 5.13.2 / Windows）的完整做法与踩坑经验。
+产物分为三部分，均可用 `workbuddy/install.py` 一键装配：
+
+| 部分 | 作用 | 安装位置（`~/.workbuddy`，除非另注） |
+|---|---|---|
+| 本地插件 | 技能 `nettrace` + 两个 MCP 服务（`app` / `universal-netlist`） | `plugins/marketplaces/workbuddy-plugins-local/nettrace`（并复制到 `plugins/cache/...`） |
+| 全局 MCP | 让会话真正能调用 `nettrace_app` 工具 | `~/.workbuddy/mcp.json` → `mcpServers.nettrace-app` |
+| 本地 UI 扩展 | 左侧栏常驻入口 + 嵌入 NetTrace WebUI | `extensions-dev/nettrace`，WebUI 服务监听 `127.0.0.1:18765` |
+
+## 一键安装
+
+```powershell
+python workbuddy/install.py
+```
+
+脚本是幂等的，会依次完成：装配插件包 → 注册本地市场 → 写入客户端安装态 → 全局 MCP 挂载 →
+写入 `extensions-dev/nettrace` → 生成开机自启脚本并拉起后台 WebUI → 打印结果。
+完成后**彻底退出并重新打开 WorkBuddy**，再把左侧「发现 → 自定义菜单（更多）」里的
+**NetTrace 原理图透视** 拖到左侧栏即可常驻。
+
+环境变量：
+
+- `WORKBUDDY_CONFIG_DIR`：覆盖 `~/.workbuddy`。
+- `WORKBUDDY_WB_SDK`：指定 WorkBuddy 自带访客 SDK `wb.js` 的路径（默认自动在安装目录里找）。
+
+## 仓库内对应文件
+
+```
+workbuddy/
+├── install.py                     # 一键安装/更新脚本
+├── plugin/                        # WorkBuddy 插件清单（装配时与 bin / ui / skills 合并）
+│   ├── .codebuddy-plugin/plugin.json
+│   ├── mcp.json
+│   └── skills/nettrace/SKILL.md
+└── extension/                     # 本地 UI 扩展源码
+    ├── extension.json
+    ├── distribution.request.json
+    └── ui/index.html
+```
+
+`wb.js`（约 90 KB，WorkBuddy 访客 SDK）**不入库**，安装时从本机客户端目录
+`<WorkBuddy>/versions/<ver>/resources/wb-guest-sdk/wb.js` 复制。
+
+---
+
+## 踩坑记录（按踩到的顺序）
+
+### 1. 插件格式不通用：Antigravity 插件不能直接给 WorkBuddy 用
+
+| 项 | Antigravity / Gemini | WorkBuddy |
+|---|---|---|
+| 清单位置 | 根目录 `plugin.json` | `.codebuddy-plugin/plugin.json`（带 `$schema`） |
+| 展示信息 | 顶层 `displayName` / `logo` / `suggestedPrompts` | `extensions["ai.workbuddy"].display` + `connectors[]`，图标放 `ai.workbuddy/assets/icon.svg` |
+| MCP 配置 | `mcp_config.json` | `mcp.json`，每个服务必须有 `"type": "stdio"` |
+| 路径变量 | `${PLUGIN_ROOT}` / `${PLUGIN_DATA}` | 同名，但只允许出现在 `args` / `env` 值 / `cwd` |
+
+### 2. 桌面端没有「本地插件市场」入口
+
+- 5.13.2 桌面端只展示内置/官方/专家市场，`workbuddy-plugins-local` 不会出现在 UI 里。
+- 代码里有 `watchLocalCreatedPlugins` 想自动采纳新注册的本地插件，但首次运行时会把
+  **已注册的插件记入 baseline**（`.local-plugins-seen.json`）而不安装，属于"先有鸡还是先有蛋"。
+- 解决：直接按客户端自己的安装态写入 `installed_plugins.json`、`known_marketplaces.json`、
+  `settings.json.enabledPlugins`，并把插件包复制到 `plugins/cache/<market>/<name>/<version>`。
+  重启后日志可见 `PluginLoaderManager: nettrace@workbuddy-plugins-local`（1 skill + 2 MCP）。
+
+### 3. 插件自带的 MCP 在桌面端会话里会被跳过
+
+日志：`skipped plugin mcpServers (plugin:nettrace:app, plugin:nettrace:universal-netlist, ...)
+because strictMcpConfig is enabled`。桌面端所有会话都走 strict 模式，插件 MCP 不直接暴露。
+解决：把 `nettrace-app`（以及需要的话 `universal-netlist`）写进全局 `~/.workbuddy/mcp.json`，
+工具即以 `mcp__<server>__<tool>` 形式出现在新会话。
+
+### 4. 左侧栏「常驻入口」的真相
+
+- UI 扩展（`extensions-dev/<id>` 或已安装扩展）靠 `extension.json` 的 `ui.entry` 声明入口。
+- 代码里 `placement: "sidebar"` 只对 `distribution.kind === "builtin"` 的**已签名内置扩展**生效；
+  其他来源一律改写为 `more`。打包版里允许未签名 builtin 的开关恒为假，不能伪装。
+- 非内置入口落在左侧「发现 / 更多」下的 **自定义菜单**，**可以被用户拖到左侧栏固定** —— 这就是
+  "常驻左侧栏"的可行路径：`placement: "more"` + 用户手动拖拽（一次即可）。
+- 本地开发扩展放在 `~/.workbuddy/extensions-dev/<id>/`，无需签名，启动时自动扫描（`[ext-scan]` 日志）。
+
+### 5. 扩展入口必须是 HTML 页面，不能是 `remoteEntry.js`
+
+- 宿主 `resolveContainerFromUrl(url)`：`.js` 结尾 → `module-federation`，其他 → `iframe`。
+- `resolveContainer()` 又规定：**非 builtin 的扩展如果是 module-federation，直接判
+  `unsupported-federation-for-non-builtin`**，界面表现为「插件加载失败 / 请检查网络后重新加载」。
+- 因此 `ui.entry.url` 指向 `./ui/index.html`，由宿主用 sandbox iframe 加载；页内再嵌
+  `<iframe src="http://127.0.0.1:18765/">` 承载 NetTrace WebUI。
+- 页面建议引入 WorkBuddy 访客 SDK `wb.js` 参与握手（本地拷贝，离线可用）。
+- 主窗口 CSP 的 `frame-src` 明确包含 `http://127.0.0.1:*`、`wb-extension:`，内嵌本机服务不会被拦。
+- 修改扩展后提升 `extension.json` 的 `version`（如 `0.0.2`）并重启客户端以刷新缓存。
+
+### 6. 后台 WebUI 需要独立常驻
+
+- 扩展运行在渲染进程沙箱里，无法自己拉起 Python 服务。
+- 由 `install.py` 生成 `start_webui_hidden.vbs`（隐藏窗口跑 `nettrace_server.py --http-port 18765`），
+  并复制到 Windows 启动文件夹 `NetTraceWebUI.vbs` 实现开机自启；同时保留 `start_webui.cmd` 供手动启动。
+- 数据目录 `~/.workbuddy/plugins/data/nettrace-workbuddy-plugins-local`，与扩展 `ui.entry` 的端口约定一致。
+
+### 7. 定位问题的日志位置
+
+- `~/.workbuddy/logs/<date>/*.log`：`[PluginLoaderManager]`、`[MCPExtensionLoader]` 观察插件加载；
+- `~/.workbuddy/logs/daemon.log`：`scope: daemon-server:WBBridge` 的 `[ext-scan]` 行，列出扫描根
+  （`extensions-dev` / `extensions` / bundled）与候选扩展清单，能直接判断扩展是否被发现；
+- 客户端界面英文文案 key 可检索 `extensionMount.status.*`（loadFailed / disabled / notFound 等）。
+
+## 验证清单
+
+1. `curl http://127.0.0.1:18765/` 返回 200（页面约 307 KB）。
+2. 重启后 `daemon.log` 出现 `[ext-scan] - nettrace @ ...\extensions-dev\nettrace`。
+3. 左侧「发现 → 自定义菜单」出现「NetTrace 原理图透视」，拖到左侧栏后点击可加载界面。
+4. 新会话里工具列表包含 `mcp__app__open_nettrace` 等 9 个工具。
