@@ -1,11 +1,12 @@
 # 在 WorkBuddy 中接入 NetTrace（本地侧栏扩展）
 
 本文记录把 NetTrace 接入 WorkBuddy 桌面端（实测 5.13.2 / Windows）的完整做法与踩坑经验。
-产物分为三部分，均可用 `workbuddy/install.py` 一键装配：
+**本仓库即 WorkBuddy 本地插件源**，固定在 `~/.workbuddy/plugins/marketplaces/workbuddy-plugins-local/nettrace`，
+仓库根目录直接就是插件包（保留 `.git`，可直接 `git pull` 更新）。产物分为三部分，由 `workbuddy/install.py` 同步安装：
 
 | 部分 | 作用 | 安装位置（`~/.workbuddy`，除非另注） |
 |---|---|---|
-| 本地插件 | 技能 `nettrace` + 两个 MCP 服务（`app` / `universal-netlist`） | `plugins/marketplaces/workbuddy-plugins-local/nettrace`（并复制到 `plugins/cache/...`） |
+| 本地插件 | 技能 `nettrace` + 两个 MCP 服务（`app` / `universal-netlist`） | 仓库根即源 `plugins/marketplaces/workbuddy-plugins-local/nettrace`；运行副本同步到 `plugins/cache/workbuddy-plugins-local/nettrace/<version>` |
 | 全局 MCP | 让会话真正能调用 `nettrace_app` 工具 | `~/.workbuddy/mcp.json` → `mcpServers.nettrace-app` |
 | 本地 UI 扩展 | 左侧栏常驻入口 + 嵌入 NetTrace WebUI | `extensions-dev/nettrace`，WebUI 服务监听 `127.0.0.1:18765` |
 
@@ -15,8 +16,8 @@
 python workbuddy/install.py
 ```
 
-脚本是幂等的，会依次完成：装配插件包 → 注册本地市场 → 写入客户端安装态 → 全局 MCP 挂载 →
-写入 `extensions-dev/nettrace` → 生成开机自启脚本并拉起后台 WebUI → 打印结果。
+脚本是幂等的：校验仓库位置 → 同步插件到 `plugins/cache` → 注册本地市场 → 写入客户端安装态 →
+全局 MCP 挂载 → 写入 `extensions-dev/nettrace` → 生成自启脚本并拉起后台 WebUI → 打印结果。
 完成后**彻底退出并重新打开 WorkBuddy**，再把左侧「发现 → 自定义菜单（更多）」里的
 **NetTrace 原理图透视** 拖到左侧栏即可常驻。
 
@@ -28,17 +29,21 @@ python workbuddy/install.py
 ## 仓库内对应文件
 
 ```
-workbuddy/
-├── install.py                     # 一键安装/更新脚本
-├── plugin/                        # WorkBuddy 插件清单（装配时与 bin / ui / skills 合并）
-│   ├── .codebuddy-plugin/plugin.json
-│   ├── mcp.json
-│   └── skills/nettrace/SKILL.md
-└── extension/                     # 本地 UI 扩展源码
-    ├── extension.json             # ui.entry(iframe) + service(fork 后台服务)
-    ├── distribution.request.json
-    ├── server/index.cjs           # 随 WorkBuddy 启停的守护：拉起/守护 18765 WebUI
-    └── ui/index.html
+nettrace/（仓库根 = WorkBuddy 插件包 = ~/.workbuddy/plugins/marketplaces/workbuddy-plugins-local/nettrace）
+├── .codebuddy-plugin/plugin.json  # WorkBuddy 插件清单（版本、display、connectors）
+├── mcp.json                       # app / universal-netlist 两个 stdio 服务
+├── ai.workbuddy/assets/icon.svg   # 插件图标
+├── skills/nettrace/SKILL.md       # 技能说明（工具命名适配 WorkBuddy）
+├── bin/  ui/app.html              # 后端与单文件 WebUI
+├── workbuddy/
+│   ├── install.py                 # 一键安装/同步脚本
+│   └── extension/                 # 本地 UI 扩展源码
+│       ├── extension.json         # ui.entry(iframe) + service(fork 后台服务)
+│       ├── distribution.request.json
+│       ├── server/index.cjs       # 随 WorkBuddy 启停的守护：拉起/守护 18765 WebUI
+│       └── ui/index.html
+├── plugin.json / mcp_config.json / assets/logo.svg   # 旧 Antigravity/Gemini 插件清单（保留兼容）
+└── docs/WORKBUDDY.md
 ```
 
 `wb.js`（约 90 KB，WorkBuddy 访客 SDK）**不入库**，安装时从本机客户端目录

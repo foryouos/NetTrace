@@ -4,15 +4,16 @@
 NetTrace × WorkBuddy 一键安装脚本（Windows）
 
 完成以下动作（幂等，可重复执行）：
-1. 把本仓库装配成 WorkBuddy 本地插件（workbuddy/plugin 清单 + bin + ui/app.html + SKILL.md），
-   放入 `plugins/marketplaces/workbuddy-plugins-local/nettrace`；
+1. 本仓库本身就是 WorkBuddy 本地插件（根目录即 `.codebuddy-plugin/plugin.json` + `mcp.json` +
+   `ai.workbuddy/assets/icon.svg` + `bin/` + `ui/app.html` + `skills/`），约定位于
+   `plugins/marketplaces/workbuddy-plugins-local/nettrace`，脚本只负责把它同步到 `plugins/cache/...`；
 2. 注册本地市场并写入客户端安装态（cache / installed_plugins.json / known_marketplaces.json /
    settings.json.enabledPlugins），使插件在重启后随 WorkBuddy 加载；
 3. 把 `nettrace-app` 挂进全局 `mcp.json`（桌面端 strictMcpConfig 会跳过插件自带 MCP，需全局挂载）；
-4. 生成并安装本地 UI 扩展 `extensions-dev/nettrace`（iframe 容器 + 嵌套 WebUI + 访客 SDK）；
-5. 写入开机自启脚本并拉起后台 WebUI 服务（http://127.0.0.1:18765/）。
+4. 生成并安装本地 UI 扩展 `extensions-dev/nettrace`（iframe 容器 + 嵌套 WebUI + 访客 SDK + service 守护）；
+5. 写入自启脚本并在服务未运行时拉起后台 WebUI（http://127.0.0.1:18765/）。
 
-用法：
+用法（仓库应位于 `~/.workbuddy/plugins/marketplaces/workbuddy-plugins-local/nettrace`）：
     python workbuddy/install.py
 环境变量：
     WORKBUDDY_CONFIG_DIR   覆盖 ~/.workbuddy
@@ -80,30 +81,6 @@ def find_wb_sdk() -> Path | None:
                 if cand.is_file():
                     return cand
     return None
-
-
-def assemble_plugin(plugin_src: Path, version: str) -> None:
-    if plugin_src.exists():
-        shutil.rmtree(plugin_src)
-    (plugin_src / "bin").mkdir(parents=True)
-    for py in sorted((REPO / "bin").glob("*.py")):
-        shutil.copy2(py, plugin_src / "bin" / py.name)
-    (plugin_src / "ui").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(REPO / "ui" / "app.html", plugin_src / "ui" / "app.html")
-    shutil.copy2(REPO / "README.md", plugin_src / "README.md")
-
-    wb_plugin = REPO / "workbuddy" / "plugin"
-    shutil.copytree(wb_plugin / ".codebuddy-plugin", plugin_src / ".codebuddy-plugin")
-    shutil.copy2(wb_plugin / "mcp.json", plugin_src / "mcp.json")
-    (plugin_src / "skills" / "nettrace").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(wb_plugin / "skills" / "nettrace" / "SKILL.md", plugin_src / "skills" / "nettrace" / "SKILL.md")
-    (plugin_src / "ai.workbuddy" / "assets").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(REPO / "assets" / "logo.svg", plugin_src / "ai.workbuddy" / "assets" / "icon.svg")
-
-    manifest_path = plugin_src / ".codebuddy-plugin" / "plugin.json"
-    manifest = load_json(manifest_path, {})
-    manifest["version"] = version
-    save_json(manifest_path, manifest)
 
 
 def install_extension(ext_dir: Path, plugin_src: Path, data_dir: Path) -> bool:
@@ -194,13 +171,19 @@ def main() -> int:
     backup_dir = WB_DIR / "plugins" / ".nettrace-install-backup"
     step(f"WorkBuddy 配置目录: {WB_DIR}")
 
-    # ---- 1. 装配插件到本地市场 ----
+    # ---- 1. 校验仓库位置（仓库根目录就是 WorkBuddy 插件包） ----
     market_dir = WB_DIR / "plugins" / "marketplaces" / MARKETPLACE
     plugin_src = market_dir / PLUGIN_NAME
-    src_manifest = load_json(REPO / "workbuddy" / "plugin" / ".codebuddy-plugin" / "plugin.json", {})
+    src_manifest = load_json(REPO / ".codebuddy-plugin" / "plugin.json", {})
+    if not src_manifest:
+        raise SystemExit(f"未找到 WorkBuddy 插件清单: {REPO / '.codebuddy-plugin' / 'plugin.json'}")
     version = str(src_manifest.get("version", "1.0.0"))
-    assemble_plugin(plugin_src, version)
-    step(f"插件包已装配: {plugin_src} (v{version})")
+    if REPO.resolve() != plugin_src.resolve():
+        raise SystemExit(
+            "请先把本仓库放到 WorkBuddy 本地插件目录后再执行安装：\n"
+            f"  期望位置: {plugin_src}\n  当前路径: {REPO}"
+        )
+    step(f"插件仓库已就位: {plugin_src} (v{version})")
 
     # ---- 2. 注册本地市场 ----
     market_manifest_path = market_dir / ".codebuddy-plugin" / "marketplace.json"
@@ -227,8 +210,11 @@ def main() -> int:
     # ---- 3. 写入客户端安装态 ----
     cache_dir = WB_DIR / "plugins" / "cache" / MARKETPLACE / PLUGIN_NAME / version
     if cache_dir.exists():
-        shutil.rmtree(cache_dir)
-    shutil.copytree(plugin_src, cache_dir)
+        shutil.rmtree(cache_dir, ignore_errors=True)
+    shutil.copytree(
+        plugin_src, cache_dir,
+        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "workbuddy", "docs", ".gitignore"),
+    )
 
     now = now_iso()
     ip_path = WB_DIR / "plugins" / "installed_plugins.json"
@@ -287,9 +273,9 @@ def main() -> int:
     has_sdk = install_extension(ext_dir, plugin_src, data_dir)
     step(f"UI 扩展已写入: {ext_dir}" + ("" if has_sdk else "（⚠ 未找到 wb.js 访客 SDK，页面可能无法握手；可用 WORKBUDDY_WB_SDK 指定）"))
 
-    # ---- 6. 自启脚本 + 拉起后台服务 ----
-    write_launchers(data_dir, plugin_src, python_exe)
-    ok = ensure_server(plugin_src, data_dir, python_exe)
+    # ---- 6. 自启脚本 + 拉起后台服务（运行的是 cache 副本，避免占用/污染仓库） ----
+    write_launchers(data_dir, cache_dir, python_exe)
+    ok = ensure_server(cache_dir, data_dir, python_exe)
     step(f"后台 WebUI: http://{HOST}:{PORT}/ " + ("已在线" if ok else "⚠ 启动失败，请检查端口 18765"))
 
     print(

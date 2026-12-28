@@ -10,13 +10,13 @@ description: 打开并使用 NetTrace 原理图链路透视插件分析 Cadence 
 ## 核心工作流
 
 1. **打开可视化 WebUI 插件面板**：
-   - 调用 `nettrace_app` MCP 服务中的 `open_nettrace` 工具（传入可选 `dsn_path` 和 `interface_id`），在侧边栏或全局插件页面直接呈现交互式原理图链路图。
+   - 调用 `app` 连接器（NetTrace 服务名 `app`，工具名 `open_nettrace`，WorkBuddy 中通常显示为 `mcp__app__open_nettrace`）并传入可选 `dsn_path` 和 `interface_id`，呈现交互式原理图链路图。
    - 用户也可以直接将 `.DSN` 文件拖入插件左侧虚线框内自动解析。
 
 2. **自动化跨页链路追踪与 AI 辅助审图**：
    - 调用 `analyze_dsn_interfaces` 获取整板所有对外接口清单、跨页范围、GPIO 控制数与 ERC 告警统计。
    - 调用 `trace_interface_chain` 获取特定接口（如 `EDP`、`MINIDP1`、`USB-C2`、`COM1`）从接口座子经过 ESD 保护、耦合电容/共模电感、桥接转换芯片（如 MIPI→eDP `CS5523`、USB Hub `FE8.1`、USB→UART `CP2102N`、PD 芯片 `RT1715`）、负载开关/LDO/升压芯片、MOSFET 电平转换直至主控 SoC 的完整拓扑。
-   - 如需进一步底层网表核查，可直接调用本插件自动集成的 `nettrace_universal-netlist` MCP 工具（`query_component`、`query_xnet_by_pin`、`query_page`、`run_erc`、`render_page`）。
+   - 如需进一步底层网表核查，可直接调用本插件自动集成的 `universal-netlist` 连接器工具（`query_component`、`query_xnet_by_pin`、`query_page`、`run_erc`、`render_page`；WorkBuddy 中通常显示为 `mcp__universal-netlist__<工具名>`）。该连接器为本地 stdio 进程，无授权步骤；若提示未连接，请告知用户检查本机 `universal-netlist` 是否已安装。
 
 3. **面向软件工程师的关键输出规范**：
    - 明确列出每个控制信号的 **SoC GPIO 编号、Ball 脚位号、网络名、有效电平极性**（注意区分单级 NMOS 反相与双级 NMOS 同相电平转换）。
