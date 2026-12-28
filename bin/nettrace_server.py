@@ -19,6 +19,8 @@ import os
 import re
 import sys
 import threading
+import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -51,6 +53,175 @@ class NetTraceEngine:
         self.current_interface_id: str | None = None
         self._upload_buffers: dict[str, bytearray] = {}
         self._lock = threading.Lock()
+        # 后台解析任务（离开页面不中断；页面重新打开后可恢复进度）
+        self._job_lock = threading.RLock()
+        self._job: dict[str, Any] | None = None
+        self._job_cancel = False
+
+    # ------------------------------------------------------------------
+    # Background analysis job
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _now_ms() -> int:
+        return int(time.time() * 1000)
+
+    @staticmethod
+    def _progress_cap_for(pct: float) -> float:
+        if pct < 14:
+            return 11.0
+        if pct < 22:
+            return 17.0
+        if pct < 58:
+            return 55.0
+        if pct < 62:
+            return 61.0
+        if pct < 84:
+            return 82.0
+        if pct < 94:
+            return 92.0
+        if pct < 99:
+            return 97.0
+        return 99.0
+
+    def _job_snapshot(self) -> dict[str, Any] | None:
+        with self._job_lock:
+            return dict(self._job) if self._job else None
+
+    def job_active(self) -> bool:
+        job = self._job_snapshot()
+        return bool(job and job.get("status") in ("running", "queued"))
+
+    def _progress_cb(self, pct: float, message: str) -> None:
+        with self._job_lock:
+            job = self._job
+            if not job or job.get("status") != "running":
+                return
+            cur = float(job.get("progress") or 0.0)
+            job["progress"] = max(cur, min(float(pct), 99.0))
+            job["progressCap"] = max(float(job.get("progressCap") or 0.0), self._progress_cap_for(float(pct)))
+            job["message"] = message
+            job["updatedAt"] = self._now_ms()
+
+    def _creep_loop(self, job_id: str) -> None:
+        """解析阻塞在单个 MCP 调用（如导出网表）期间，让进度条平滑爬升到当前阶段的封顶值。"""
+        while True:
+            time.sleep(0.5)
+            with self._job_lock:
+                job = self._job
+                if not job or job.get("id") != job_id or job.get("status") != "running":
+                    return
+                p = float(job.get("progress") or 0.0)
+                cap = float(job.get("progressCap") or 99.0)
+                if p < cap:
+                    job["progress"] = min(cap, p + 0.35)
+                    job["updatedAt"] = self._now_ms()
+
+    def _run_job(self, job_id: str, dsn_path: str, interface_id: str | None) -> None:
+        def cancelled() -> bool:
+            with self._job_lock:
+                return self._job_cancel or not self._job or self._job.get("id") != job_id
+
+        threading.Thread(target=self._creep_loop, args=(job_id,), daemon=True).start()
+        try:
+            self.analyzer.progress_cb = self._progress_cb
+            state = self.build_ui_state(dsn_path=dsn_path, interface_id=interface_id)
+            if cancelled():
+                if self.current_dsn == dsn_path:
+                    self.current_dsn = None
+                    self.current_interface_id = None
+                return
+            if state.get("error"):
+                with self._job_lock:
+                    if self._job and self._job.get("id") == job_id:
+                        self._job.update(status="error", error=str(state["error"]), message="解析失败",
+                                         updatedAt=self._now_ms())
+                return
+            with self._job_lock:
+                if self._job and self._job.get("id") == job_id:
+                    self._job.update(status="done", progress=100.0, message="解析完成", updatedAt=self._now_ms())
+                    self._job = None
+        except Exception as exc:  # noqa: BLE001
+            if cancelled():
+                return
+            with self._job_lock:
+                if self._job and self._job.get("id") == job_id:
+                    self._job.update(status="error", error=str(exc), message="解析失败",
+                                     updatedAt=self._now_ms())
+        finally:
+            self.analyzer.progress_cb = None
+
+    def running_state(self) -> dict[str, Any]:
+        """有后台任务运行时的轻量状态快照（不触发任何分析）。"""
+        try:
+            mcp_status = self.mcp.status()
+        except Exception:  # noqa: BLE001
+            mcp_status = {"connected": False, "transport": "stdio", "serverName": "universal-netlist"}
+        return {
+            "mcpStatus": mcp_status,
+            "recentFiles": self.discover_local_dsn_files(),
+            "board": None,
+            "selectedInterfaceId": None,
+            "activeTrace": None,
+            "mcpLogs": list(self.mcp.call_logs)[:30],
+            "error": None,
+            "job": self._job_snapshot(),
+        }
+
+    def start_analysis(self, dsn_path: str, interface_id: str | None = None) -> dict[str, Any]:
+        """启动（或在已有任务时复用）后台解析任务，立即返回任务状态。"""
+        with self._job_lock:
+            cur = self._job
+            if cur and cur.get("status") in ("running", "queued"):
+                return self.running_state()
+            try:
+                p = Path(str(dsn_path)).expanduser().resolve()
+            except Exception:  # noqa: BLE001
+                p = Path(str(dsn_path))
+            job_id = "job_" + uuid.uuid4().hex[:10]
+            now = self._now_ms()
+            self._job = {
+                "id": job_id,
+                "filename": p.name,
+                "path": str(p),
+                "status": "running",
+                "progress": 2.0,
+                "progressCap": 5.0,
+                "message": "准备解析…",
+                "startedAt": now,
+                "updatedAt": now,
+                "error": None,
+            }
+            self._job_cancel = False
+            self.current_interface_id = interface_id
+        threading.Thread(
+            target=self._run_job, args=(job_id, str(p), interface_id),
+            daemon=True, name="nettrace-analysis",
+        ).start()
+        return self.running_state()
+
+    def get_ui_state(self) -> dict[str, Any]:
+        """供 app_get_state / open_nettrace 使用的统一入口：任务中返回进度，否则返回正常状态。"""
+        job = self._job_snapshot()
+        if job and job.get("status") in ("running", "queued"):
+            return self.running_state()
+        state = self.build_ui_state()
+        if job and job.get("status") == "error":
+            state["job"] = job
+        return state
+
+    def select_interface(self, interface_id: str) -> dict[str, Any]:
+        if self.job_active():
+            return self.running_state()
+        self.current_interface_id = interface_id
+        return self.build_ui_state(dsn_path=self.current_dsn, interface_id=interface_id)
+
+    def close_schematic(self) -> dict[str, Any]:
+        with self._job_lock:
+            self._job_cancel = True
+            self._job = None
+        self.current_dsn = None
+        self.current_interface_id = None
+        return self.build_ui_state(dsn_path=None, interface_id=None)
 
     def ensure_connected(self) -> dict[str, Any]:
         try:
@@ -196,7 +367,9 @@ class NetTraceEngine:
         dest = self.upload_dir / safe_name
         dest.write_bytes(full_bytes)
         self.current_interface_id = None
-        return self.build_ui_state(dsn_path=str(dest), interface_id=None)
+        # 落盘后交给后台线程解析：HTTP 请求立即返回任务状态，前端改轮询进度；
+        # 即便前端页面离开/刷新，解析仍在后台继续，重新打开后 app_get_state 可恢复进度。
+        return self.start_analysis(str(dest))
 
 
 def load_app_html() -> str:
@@ -327,44 +500,56 @@ def build_tool_definitions() -> list[dict[str, Any]]:
     ]
 
 
-def dispatch_tool_call(engine: NetTraceEngine, name: str, args: dict[str, Any]) -> dict[str, Any]:
-    if name in {"open_nettrace", "app_get_state"}:
-        state = engine.build_ui_state(
-            dsn_path=args.get("dsn_path"),
-            interface_id=args.get("interface_id"),
+def _state_summary_text(state: dict[str, Any]) -> str:
+    board = state.get("board")
+    tr = state.get("activeTrace")
+    job = state.get("job")
+    if board and tr:
+        return (
+            f"已加载原理图 {board['filename']}（共 {board['pageCount']} 页，主控 {board['socRef']}·{board['socName']}），"
+            f"识别出 {len(board['interfaces'])} 个对外接口。当前展示接口：{tr['title']} ({tr['interfaceId']})，"
+            f"跨页 {' → '.join(tr['pagesCrossed'])}，关键控制 GPIO {len(tr['gpioSummary'])} 个，ERC 诊断 {len(tr['ercIssues'])} 项。"
         )
-        board = state.get("board")
-        tr = state.get("activeTrace")
-        if board and tr:
-            summary_txt = (
-                f"已加载原理图 {board['filename']}（共 {board['pageCount']} 页，主控 {board['socRef']}·{board['socName']}），"
-                f"识别出 {len(board['interfaces'])} 个对外接口。当前展示接口：{tr['title']} ({tr['interfaceId']})，"
-                f"跨页 {' → '.join(tr['pagesCrossed'])}，关键控制 GPIO {len(tr['gpioSummary'])} 个，ERC 诊断 {len(tr['ercIssues'])} 项。"
-            )
+    if job and job.get("status") in ("running", "queued"):
+        return (
+            f"正在解析 {job.get('filename', '')}（{round(float(job.get('progress') or 0))}%）："
+            f"{job.get('message', '')}。解析在后台进行，离开页面不会中断。"
+        )
+    if job and job.get("status") == "error":
+        return f"解析失败：{job.get('error')}"
+    return "NetTrace 原理图链路透视面板已就绪，请拖入 .DSN 原理图文件。"
+
+
+def dispatch_tool_call(engine: NetTraceEngine, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if name == "open_nettrace":
+        if args.get("dsn_path"):
+            state = engine.start_analysis(args["dsn_path"], args.get("interface_id"))
         else:
-            summary_txt = "NetTrace 原理图链路透视面板已就绪，请拖入 .DSN 原理图文件。"
+            state = engine.get_ui_state()
         return {
-            "content": [{"type": "text", "text": summary_txt}],
+            "content": [{"type": "text", "text": _state_summary_text(state)}],
+            "structuredContent": state,
+        }
+
+    if name == "app_get_state":
+        state = engine.get_ui_state()
+        return {
+            "content": [{"type": "text", "text": _state_summary_text(state)}],
             "structuredContent": state,
         }
 
     if name == "app_load_dsn":
-        engine.current_interface_id = None
-        state = engine.build_ui_state(
-            dsn_path=args.get("dsn_path"),
-            interface_id=args.get("interface_id"),
-        )
+        state = engine.start_analysis(args["dsn_path"], args.get("interface_id"))
         return {
-            "content": [{"type": "text", "text": f"Loaded {args.get('dsn_path')}"}],
+            "content": [{"type": "text", "text": _state_summary_text(state)}],
             "structuredContent": state,
         }
 
     if name == "app_select_interface":
         iid = args["interface_id"]
-        engine.current_interface_id = iid
-        state = engine.build_ui_state(dsn_path=engine.current_dsn, interface_id=iid)
+        state = engine.select_interface(iid)
         return {
-            "content": [{"type": "text", "text": f"Selected interface {iid}"}],
+            "content": [{"type": "text", "text": _state_summary_text(state)}],
             "structuredContent": state,
         }
 
@@ -377,21 +562,22 @@ def dispatch_tool_call(engine: NetTraceEngine, name: str, args: dict[str, Any]) 
             data_b64=args["data_b64"],
         )
         return {
-            "content": [{"type": "text", "text": "Chunk processed"}],
+            "content": [{"type": "text", "text": _state_summary_text(res) if res.get("job") else "Chunk processed"}],
             "structuredContent": res,
         }
 
     if name == "app_get_mcp_logs":
-        payload = {"mcpStatus": engine.ensure_connected(), "mcpLogs": list(engine.mcp.call_logs)[:60]}
+        payload = {"mcpStatus": engine.mcp.status(), "mcpLogs": list(engine.mcp.call_logs)[:60]}
+        job = engine._job_snapshot()
+        if job:
+            payload["job"] = job
         return {
             "content": [{"type": "text", "text": f"{len(payload['mcpLogs'])} MCP calls recorded"}],
             "structuredContent": payload,
         }
 
     if name == "app_close_dsn":
-        engine.current_dsn = None
-        engine.current_interface_id = None
-        state = engine.build_ui_state(dsn_path=None, interface_id=None)
+        state = engine.close_schematic()
         return {
             "content": [{"type": "text", "text": "Closed schematic"}],
             "structuredContent": state,
@@ -503,6 +689,16 @@ def run_mcp_stdio_loop(engine: NetTraceEngine) -> None:
         sys.stdout.flush()
 
 
+def inject_standalone_flag(html: str) -> str:
+    """独立 HTTP 模式页内注入标记：即使页面被嵌套在 iframe 中，前端也走 HTTP /api/tool 而不是误判为 MCP App 宿主。"""
+    flag = "<script>window.__NETTRACE_STANDALONE__=true;</script>"
+    if "__NETTRACE_STANDALONE__" in html:
+        return html
+    if "<head>" in html:
+        return html.replace("<head>", "<head>\n  " + flag, 1)
+    return flag + html
+
+
 def run_http_preview_server(engine: NetTraceEngine, port: int, preload_dsn: str | None = None) -> None:
     if preload_dsn:
         engine.build_ui_state(dsn_path=preload_dsn)
@@ -513,9 +709,10 @@ def run_http_preview_server(engine: NetTraceEngine, port: int, preload_dsn: str 
 
         def do_GET(self) -> None:
             if self.path == "/" or self.path.startswith("/?"):
-                html = load_app_html().encode("utf-8")
+                html = inject_standalone_flag(load_app_html()).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(html)))
                 self.end_headers()
                 self.wfile.write(html)

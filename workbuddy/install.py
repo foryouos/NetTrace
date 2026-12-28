@@ -160,12 +160,21 @@ def port_open() -> bool:
 def ensure_server(plugin_src: Path, data_dir: Path, python_exe: str) -> bool:
     if port_open():
         return True
-    creationflags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
-    subprocess.Popen(
-        [python_exe, str(plugin_src / "bin" / "nettrace_server.py"), "--http-port", str(PORT), "--data-dir", str(data_dir)],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-        creationflags=creationflags, close_fds=True,
-    )
+    # 分离启动：脱离父进程作业对象（CREATE_BREAKAWAY_FROM_JOB），否则某些宿主/沙箱环境里
+    # 服务进程后续再拉起 universal-netlist 子进程会异常退出（曾遇到 exit=5）。
+    cmd = [python_exe, str(plugin_src / "bin" / "nettrace_server.py"), "--http-port", str(PORT), "--data-dir", str(data_dir)]
+    if os.name == "nt":
+        flag_sets = [0x00000008 | 0x00000200 | 0x01000000, 0x00000008 | 0x00000200]  # DETACHED|NEW_GROUP|BREAKAWAY, fallback
+        for flags in flag_sets:
+            try:
+                subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 creationflags=flags, close_fds=True)
+                break
+            except OSError:
+                continue
+    else:
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)
     for _ in range(20):
         time.sleep(0.5)
         if port_open():

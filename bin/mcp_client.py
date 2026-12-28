@@ -111,7 +111,20 @@ class UniversalNetlistMCPClient:
         while True:
             line = self._proc.stdout.readline()
             if not line:
-                raise RuntimeError("universal-netlist MCP stdout closed unexpectedly")
+                detail = ""
+                try:
+                    code = self._proc.poll()
+                    if code is None:
+                        code = self._proc.wait(timeout=2)
+                    detail = f" (exit={code}"
+                    if self._proc.stderr:
+                        tail = (self._proc.stderr.read() or "").strip()
+                        if tail:
+                            detail += f", stderr={tail[-500:]}"
+                    detail += ")"
+                except Exception:  # noqa: BLE001
+                    detail = ""
+                raise RuntimeError("universal-netlist MCP stdout closed unexpectedly" + detail)
             line = line.strip()
             if not line:
                 continue
@@ -180,7 +193,23 @@ class UniversalNetlistMCPClient:
             env = os.environ.copy()
             env["UNIVERSAL_NETLIST_CACHE"] = "1"
             cmd = [binary, "export_schematic", str(p), "--output", str(out_file), "--cache"]
-            subprocess.run(cmd, check=True, capture_output=True, text=True, env=env)
+            last_detail = ""
+            last_code = -1
+            for attempt in range(1, 6):
+                if out_file.is_file():
+                    break
+                proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+                if proc.returncode == 0:
+                    break
+                last_code = proc.returncode
+                last_detail = (proc.stderr or proc.stdout or "").strip()
+                if attempt < 5:
+                    time.sleep(0.8 * attempt)
+            if last_code != 0 and not out_file.is_file():
+                raise RuntimeError(
+                    f"universal-netlist export_schematic failed (exit={last_code})"
+                    + (f": {last_detail[-600:]}" if last_detail else "")
+                )
             elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
             self._record_log("export_schematic", {"schematic": p.name}, f"Exported full netlist -> {out_file.name}", elapsed_ms)
 

@@ -99,7 +99,30 @@ because strictMcpConfig is enabled`。桌面端所有会话都走 strict 模式�
   并复制到 Windows 启动文件夹 `NetTraceWebUI.vbs` 实现开机自启；同时保留 `start_webui.cmd` 供手动启动。
 - 数据目录 `~/.workbuddy/plugins/data/nettrace-workbuddy-plugins-local`，与扩展 `ui.entry` 的端口约定一致。
 
-### 7. 定位问题的日志位置
+### 7. 嵌入 iframe 后误判为 MCP App 宿主，卡在解析 4%
+
+- 前端原始环境判断是 `window.parent !== window` 即视为 MCP App 宿主；放进扩展的嵌套 iframe 后恒为真，
+  初始化时 `ht`（MCP App 客户端）一旦建立，后续所有 `callServerTool` 都往父页面 postMessage，无人应答 →
+  上传第一个分片（10 MB 文件共 26 片，1/26 ≈ 4%）永远等不到返回。
+- 修复：HTTP 独立服务返回页面时注入 `<script>window.__NETTRACE_STANDALONE__=true;</script>`，
+  前端 `Kd = !window.__NETTRACE_STANDALONE__ && window.parent !== window`；MCP App 宿主路径不受影响。
+
+### 8. 解析改为后台任务：离开页面不中断、回来自动恢复
+
+- `app_upload_dsn_chunk` 最后一片 / `app_load_dsn` 落盘后立即返回 `job`（status=running, progress, message），
+  解析在 `NetTraceEngine` 的守护线程里跑；`app_get_state` 任务中返回进度快照，完成后返回完整 `board/activeTrace`。
+- 进度来源：`analyzer.load_schematic` 在各阶段调用 `progress_cb`（list_pages → run_erc → 导出网表 → 逐页解析 →
+  识别 SoC/接口），单步阻塞期间由 `_creep_loop` 平滑爬升到阶段封顶值；前端每 700ms 轮询并渲染进度条。
+- 页面刷新/重新打开时 `app_get_state` 直接拿到运行中任务，重新进入进度界面；解析不依赖浏览器连接。
+
+### 9. 后台服务里导出网表的偶发 exit=5
+
+- `universal-netlist.EXE export_schematic` 在服务进程内调用时偶发直接以退出码 5 结束（无 stderr），
+  常见于旧服务/旧子进程刚被强杀、缓存锁未释放的窗口期。已在 `mcp_client.export_full_netlist` 加 5 次指数退避重试
+  并把 stdout/stderr 尾部拼进异常；`install.py` 启动服务时使用 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP |
+  CREATE_BREAKAWAY_FROM_JOB`，避免服务进程被父作业对象限制再拉起 universal-netlist 子进程。
+
+### 10. 定位问题的日志位置
 
 - `~/.workbuddy/logs/<date>/*.log`：`[PluginLoaderManager]`、`[MCPExtensionLoader]` 观察插件加载；
 - `~/.workbuddy/logs/daemon.log`：`scope: daemon-server:WBBridge` 的 `[ext-scan]` 行，列出扫描根

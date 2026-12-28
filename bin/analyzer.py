@@ -154,6 +154,17 @@ class SchematicAnalyzer:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._boards: dict[str, dict[str, Any]] = {}
+        # 进度回调：fn(percent: float, message: str)，由外层任务调度器设置
+        self.progress_cb = None
+
+    def _emit_progress(self, pct: float, message: str) -> None:
+        cb = self.progress_cb
+        if cb is None:
+            return
+        try:
+            cb(pct, message)
+        except Exception:
+            pass
 
     def load_schematic(self, schematic_path: str) -> dict[str, Any]:
         p = Path(schematic_path).resolve()
@@ -167,13 +178,16 @@ class SchematicAnalyzer:
             return self._boards[key]
 
         # 1. MCP call: list_pages
+        self._emit_progress(6, "读取原理图页信息 (list_pages)…")
         pages_resp = self.mcp.call_tool("list_pages", {"schematic": key})
         pages_list = pages_resp.get("pages", [])
 
         # 2. MCP call: run_erc
+        self._emit_progress(12, "执行电气规则检查 (run_erc)…")
         erc_resp = self.mcp.call_tool("run_erc", {"schematic": key})
 
         # 3. Full Universal Netlist JSON
+        self._emit_progress(18, "导出完整网表（大文件时此步较慢）…")
         netlist = self.mcp.export_full_netlist(key)
         components: dict[str, dict[str, Any]] = {}
         for ref, comp in netlist.get("components", {}).items():
@@ -188,11 +202,14 @@ class SchematicAnalyzer:
         }
 
         # 4. Build or load cached page map (part -> page, symbol, notes, pinless symbol recovery)
+        self._emit_progress(58, "整理元件与网络数据…")
         pagemap_file = self.cache_dir / f"{p.stem}.{fp}.pagemap.json"
         if pagemap_file.is_file():
+            self._emit_progress(66, "载入页码映射缓存…")
             with open(pagemap_file, "r", encoding="utf-8") as f:
                 pagemap = json.load(f)
         else:
+            self._emit_progress(62, "逐页解析元件坐标与页码映射…")
             pagemap = self._build_pagemap(key, pages_list)
             with open(pagemap_file, "w", encoding="utf-8") as f:
                 json.dump(pagemap, f, ensure_ascii=False)
@@ -234,15 +251,18 @@ class SchematicAnalyzer:
                 }
 
         # 5. Identify main SoC & PMIC
+        self._emit_progress(85, "识别主控 SoC 与 PMIC…")
         soc_ref, pmic_refs = self._identify_soc_and_pmics(components, pagemap)
 
         # 6. Classify all components
+        self._emit_progress(87, "分类元件角色…")
         roles = {
             ref: self._classify_component(ref, comp, soc_ref, pmic_refs, pagemap)
             for ref, comp in components.items()
         }
 
         # 7. Discover all external interfaces
+        self._emit_progress(89, "识别对外接口并追踪跨页链路…")
         board = {
             "path": key,
             "filename": p.name,
@@ -260,6 +280,7 @@ class SchematicAnalyzer:
         }
         board["interfaces"] = self._discover_interfaces(board)
         self._boards[key] = board
+        self._emit_progress(99, "整理输出结果…")
         return board
 
     def _build_pagemap(self, schematic_path: str, pages_list: list[dict[str, Any]]) -> dict[str, Any]:
@@ -267,10 +288,17 @@ class SchematicAnalyzer:
         page_notes: dict[str, list[str]] = {}
         pinless_connectors: dict[str, dict[str, Any]] = {}
 
-        for pg in pages_list:
+        active_pages = [
+            pg for pg in pages_list
+            if (pg.get("page") or pg.get("name") or "")
+            and not (pg.get("parts", 0) == 0 and pg.get("nets", 0) == 0)
+        ]
+        for pg_index, pg in enumerate(active_pages, start=1):
             pg_name = pg.get("page") or pg.get("name") or ""
-            if not pg_name or (pg.get("parts", 0) == 0 and pg.get("nets", 0) == 0):
-                continue
+            self._emit_progress(
+                62 + 20.0 * (pg_index - 1) / max(1, len(active_pages)),
+                f"解析原理图页 {pg_index}/{len(active_pages)}：{pg_name}",
+            )
 
             all_parts = []
             all_wires = []
