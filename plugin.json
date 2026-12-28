@@ -1,0 +1,14 @@
+{
+  "name": "nettrace",
+  "displayName": "NetTrace · 原理图链路透视插件",
+  "version": "1.0.0",
+  "description": "自动集成 universal-netlist MCP 服务，支持拖入 .DSN 原理图文件，自动识别 eDP/MiniDP/USB/串口/网口/Camera/Touch 等全部对外接口，跨页追踪至 SoC 的完整引脚链路、转换芯片、供电/背光与 GPIO 控制拓扑，并自动标注 ERC 与硬件连接异常。",
+  "logo": "assets/logo.svg",
+  "homepage": "https://github.com/IntelligentElectron/universal-netlist",
+  "repository": "https://github.com/IntelligentElectron/universal-netlist",
+  "suggestedPrompts": [
+    "打开 NetTrace 原理图链路透视页面并加载 PB-P225ACT-EVT-V10-FINAL.DSN",
+    "分析原理图中 eDP 显示接口到 SoC 的完整跨页信号、转换芯片、GPIO 与背光控制链路",
+    "检查 DSN 原理图所有对外接口的 GPIO 编号分配与 ERC 连接异常"
+  ]
+}

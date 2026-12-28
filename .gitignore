@@ -1,0 +1,8 @@
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 运行期数据与本地配置
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+NetTrace MCP App Server & Standalone WebUI Preview Backend.
+- Integrates universal-netlist over persistent MCP stdio (auto-installs only if missing).
+- Serves the NetTrace interactive WebUI as an MCP App (`ui://nettrace/app.html`) with
+  `global` (left sidebar full-page), `aux_pane` (side pane), and inline chat entrypoints.
+- Supports HTML5 drag-and-drop .DSN binary chunked upload, local path loading,
+  cross-page interface discovery, pin-to-SoC topology tracing, GPIO/backlight extraction,
+  and automated ERC / hardware rule diagnostics.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+THIS_DIR = Path(__file__).resolve().parent
+PLUGIN_ROOT = THIS_DIR.parent
+sys.path.insert(0, str(THIS_DIR))
+
+from analyzer import SchematicAnalyzer
+from mcp_client import UniversalNetlistMCPClient
+
+APP_URI = "ui://nettrace/app.html"
+APP_MIME = "text/html;profile=mcp-app"
+
+
+class NetTraceEngine:
+    def __init__(self, data_dir: Path) -> None:
+        self.data_dir = data_dir
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.upload_dir = self.data_dir / "uploads"
+        self.upload_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_dir = self.data_dir / "cache"
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.recent_file = self.data_dir / "recent.json"
+
+        self.mcp = UniversalNetlistMCPClient(self.cache_dir)
+        self.analyzer = SchematicAnalyzer(self.mcp, self.cache_dir)
+
+        self.current_dsn: str | None = None
+        self.current_interface_id: str | None = None
+        self._upload_buffers: dict[str, bytearray] = {}
+        self._lock = threading.Lock()
+
+    def ensure_connected(self) -> dict[str, Any]:
+        try:
+            return self.mcp.connect()
+        except Exception as exc:
+            return {
+                "connected": False,
+                "transport": "stdio",
+                "serverName": "universal-netlist",
+                "error": str(exc),
+            }
+
+    def discover_local_dsn_files(self) -> list[dict[str, str]]:
+        found: list[str] = []
+        seen: set[str] = set()
+
+        def add_path(p_str: str) -> None:
+            if not p_str:
+                return
+            try:
+                p = Path(p_str)
+                if p.is_file() and p.suffix.lower() in {".dsn", ".prjpcb", ".kicad_pro", ".kicad_sch"}:
+                    norm = str(p.resolve())
+                    if norm.lower() not in seen:
+                        seen.add(norm.lower())
+                        found.append(norm)
+            except Exception:
+                pass
+
+        # 1. Recent history saved by NetTrace
+        if self.recent_file.is_file():
+            try:
+                for item in json.loads(self.recent_file.read_text(encoding="utf-8")):
+                    add_path(item)
+            except Exception:
+                pass
+
+        # 2. Uploaded .DSN files
+        for up in sorted(self.upload_dir.glob("*"), key=lambda x: x.stat().st_mtime, reverse=True):
+            add_path(str(up))
+
+        # 3. Inspect ~/.cache/universal-netlist/*.json parse cache probes
+        un_cache = Path.home() / ".cache" / "universal-netlist"
+        if un_cache.is_dir():
+            for jf in sorted(un_cache.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True)[:12]:
+                try:
+                    with open(jf, "r", encoding="utf-8", errors="ignore") as f:
+                        head = f.read(2048)
+                    for m in re.finditer(r'"path"\s*:\s*"([^"]+\.(?:DSN|dsn|PrjPcb|kicad_sch))"', head):
+                        raw_p = json.loads(f'"{m.group(1)}"')
+                        add_path(raw_p)
+                except Exception:
+                    pass
+
+        return [{"path": p, "name": Path(p).name} for p in found[:10]]
+
+    def _save_recent(self, path_str: str) -> None:
+        items: list[str] = [path_str]
+        if self.recent_file.is_file():
+            try:
+                for old in json.loads(self.recent_file.read_text(encoding="utf-8")):
+                    if isinstance(old, str) and old.lower() != path_str.lower():
+                        items.append(old)
+            except Exception:
+                pass
+        self.recent_file.write_text(json.dumps(items[:12], ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def build_ui_state(self, dsn_path: str | None = None, interface_id: str | None = None) -> dict[str, Any]:
+        mcp_status = self.ensure_connected()
+        recent = self.discover_local_dsn_files()
+
+        target_dsn = dsn_path or self.current_dsn
+
+        board_summary = None
+        active_trace = None
+        error_msg = None
+
+        if target_dsn:
+            try:
+                board = self.analyzer.load_schematic(target_dsn)
+                self.current_dsn = board["path"]
+                self._save_recent(board["path"])
+
+                ifaces_public = [
+                    {k: v for k, v in item.items() if k != "_cachedTrace"}
+                    for item in board["interfaces"]
+                ]
+                chosen_id = interface_id or self.current_interface_id
+                valid_ids = {i["id"].upper(): i["id"] for i in ifaces_public}
+                if not chosen_id or chosen_id.upper() not in valid_ids:
+                    chosen_id = ifaces_public[0]["id"] if ifaces_public else None
+                else:
+                    chosen_id = valid_ids[chosen_id.upper()]
+
+                self.current_interface_id = chosen_id
+                if chosen_id:
+                    active_trace = self.analyzer.get_interface_trace(board["path"], chosen_id)
+
+                board_summary = {
+                    "path": board["path"],
+                    "filename": board["filename"],
+                    "pageCount": board["pageCount"],
+                    "socRef": board["socRef"],
+                    "socName": board["components"].get(board["socRef"] or "", {}).get("value", "SoC"),
+                    "componentCount": len(board["components"]),
+                    "netCount": len(board["nets"]),
+                    "interfaces": ifaces_public,
+                }
+            except Exception as exc:
+                error_msg = str(exc)
+
+        return {
+            "mcpStatus": mcp_status,
+            "recentFiles": recent,
+            "board": board_summary,
+            "selectedInterfaceId": self.current_interface_id,
+            "activeTrace": active_trace,
+            "mcpLogs": list(self.mcp.call_logs)[:30],
+            "error": error_msg,
+        }
+
+    def handle_upload_chunk(
+        self, upload_id: str, filename: str, chunk_index: int, total_chunks: int, data_b64: str
+    ) -> dict[str, Any]:
+        safe_name = re.sub(r'[<>:"/\\|?*]', "_", Path(filename).name)
+        raw = base64.b64decode(data_b64)
+        with self._lock:
+            if chunk_index == 0 or upload_id not in self._upload_buffers:
+                self._upload_buffers[upload_id] = bytearray()
+            self._upload_buffers[upload_id].extend(raw)
+
+            if chunk_index + 1 < total_chunks:
+                return {
+                    "uploading": True,
+                    "uploadId": upload_id,
+                    "receivedChunks": chunk_index + 1,
+                    "totalChunks": total_chunks,
+                    "bytesReceived": len(self._upload_buffers[upload_id]),
+                }
+
+            full_bytes = bytes(self._upload_buffers.pop(upload_id))
+
+        dest = self.upload_dir / safe_name
+        dest.write_bytes(full_bytes)
+        self.current_interface_id = None
+        return self.build_ui_state(dsn_path=str(dest), interface_id=None)
+
+
+def load_app_html() -> str:
+    env_html = os.environ.get("NETTRACE_APP_HTML")
+    html_path = Path(env_html) if env_html else (PLUGIN_ROOT / "ui" / "app.html")
+    if html_path.is_file():
+        return html_path.read_text(encoding="utf-8")
+    return "<!doctype html><html><body><h2>NetTrace UI building...</h2></body></html>"
+
+
+def build_tool_definitions() -> list[dict[str, Any]]:
+    pane_meta = {
+        "ui": {"resourceUri": APP_URI, "visibility": ["model", "app"]},
+        "ui/resourceUri": APP_URI,
+        "com.google.antigravity/ui": {
+            "entrypoints": [
+                {"type": "aux_pane", "title": "NetTrace 原理图透视", "hideFloatingComposer": True},
+                {"type": "global", "title": "NetTrace 原理图透视"},
+            ]
+        },
+    }
+    app_only_meta = {"ui": {"visibility": ["app"]}}
+
+    return [
+        {
+            "name": "open_nettrace",
+            "title": "NetTrace 原理图透视",
+            "description": "打开 NetTrace 原理图链路透视插件 WebUI 页面。可拖入或指定 .DSN 原理图文件，可视化呈现 eDP、MiniDP、USB、串口、网口等全部对外接口跨页连接至 SoC 的完整引脚链路、转换芯片、GPIO 控制、背光与 ERC 诊断。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dsn_path": {"type": "string", "description": "可选，本地 .DSN 原理图文件路径"},
+                    "interface_id": {"type": "string", "description": "可选，默认选中的对外接口 ID（如 EDP、MINIDP1、USB-C2、COM1、USB1、LAN1）"},
+                },
+            },
+            "_meta": pane_meta,
+        },
+        {
+            "name": "analyze_dsn_interfaces",
+            "title": "解析 DSN 原理图全部对外接口",
+            "description": "通过 universal-netlist MCP 解析 .DSN 原理图，识别所有对外接口（USB、eDP、MiniDP、串口、网口、Camera、Touch 等）及其跨页页码、GPIO 数量与 ERC 异常统计。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dsn_path": {"type": "string", "description": "原理图 .DSN 文件绝对路径"},
+                },
+                "required": ["dsn_path"],
+            },
+        },
+        {
+            "name": "trace_interface_chain",
+            "title": "追踪指定对外接口至 SoC 的完整跨页链路",
+            "description": "追踪选定对外接口（如 EDP）的所有信号引脚跨页直至主控 SoC，提取中间转换芯片、电源/背光控制、电平转换、精确 GPIO 编号及 ERC 连接错误。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dsn_path": {"type": "string", "description": "原理图 .DSN 文件绝对路径"},
+                    "interface_id": {"type": "string", "description": "接口编号，例如 EDP、MINIDP1、USB-C2、USB1、COM1、LAN1、CAMERA"},
+                },
+                "required": ["dsn_path", "interface_id"],
+            },
+        },
+        {
+            "name": "app_get_state",
+            "title": "Get NetTrace UI State",
+            "description": "Fetch current MCP status, recent schematics, and active trace for the NetTrace WebUI.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "_meta": app_only_meta,
+        },
+        {
+            "name": "app_load_dsn",
+            "title": "Load DSN by Path",
+            "description": "Load a schematic file from local disk path.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dsn_path": {"type": "string"},
+                    "interface_id": {"type": "string"},
+                },
+                "required": ["dsn_path"],
+            },
+            "_meta": app_only_meta,
+        },
+        {
+            "name": "app_select_interface",
+            "title": "Select External Interface",
+            "description": "Select an external interface and return its full schematic topology trace.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "interface_id": {"type": "string"},
+                },
+                "required": ["interface_id"],
+            },
+            "_meta": app_only_meta,
+        },
+        {
+            "name": "app_upload_dsn_chunk",
+            "title": "Upload Dropped DSN File Chunk",
+            "description": "Upload a base64 chunk of a drag-and-dropped .DSN file from the WebUI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "upload_id": {"type": "string"},
+                    "filename": {"type": "string"},
+                    "chunk_index": {"type": "integer"},
+                    "total_chunks": {"type": "integer"},
+                    "data_b64": {"type": "string"},
+                },
+                "required": ["upload_id", "filename", "chunk_index", "total_chunks", "data_b64"],
+            },
+            "_meta": app_only_meta,
+        },
+        {
+            "name": "app_get_mcp_logs",
+            "title": "Get MCP Call Logs",
+            "description": "Fetch recent universal-netlist MCP stdio JSON-RPC call logs.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "_meta": app_only_meta,
+        },
+        {
+            "name": "app_close_dsn",
+            "title": "Close Current DSN",
+            "description": "Unload the current schematic and return to the clean file drop view.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "_meta": app_only_meta,
+        },
+    ]
+
+
+def dispatch_tool_call(engine: NetTraceEngine, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if name in {"open_nettrace", "app_get_state"}:
+        state = engine.build_ui_state(
+            dsn_path=args.get("dsn_path"),
+            interface_id=args.get("interface_id"),
+        )
+        board = state.get("board")
+        tr = state.get("activeTrace")
+        if board and tr:
+            summary_txt = (
+                f"已加载原理图 {board['filename']}（共 {board['pageCount']} 页，主控 {board['socRef']}·{board['socName']}），"
+                f"识别出 {len(board['interfaces'])} 个对外接口。当前展示接口：{tr['title']} ({tr['interfaceId']})，"
+                f"跨页 {' → '.join(tr['pagesCrossed'])}，关键控制 GPIO {len(tr['gpioSummary'])} 个，ERC 诊断 {len(tr['ercIssues'])} 项。"
+            )
+        else:
+            summary_txt = "NetTrace 原理图链路透视面板已就绪，请拖入 .DSN 原理图文件。"
+        return {
+            "content": [{"type": "text", "text": summary_txt}],
+            "structuredContent": state,
+        }
+
+    if name == "app_load_dsn":
+        engine.current_interface_id = None
+        state = engine.build_ui_state(
+            dsn_path=args.get("dsn_path"),
+            interface_id=args.get("interface_id"),
+        )
+        return {
+            "content": [{"type": "text", "text": f"Loaded {args.get('dsn_path')}"}],
+            "structuredContent": state,
+        }
+
+    if name == "app_select_interface":
+        iid = args["interface_id"]
+        engine.current_interface_id = iid
+        state = engine.build_ui_state(dsn_path=engine.current_dsn, interface_id=iid)
+        return {
+            "content": [{"type": "text", "text": f"Selected interface {iid}"}],
+            "structuredContent": state,
+        }
+
+    if name == "app_upload_dsn_chunk":
+        res = engine.handle_upload_chunk(
+            upload_id=args["upload_id"],
+            filename=args["filename"],
+            chunk_index=int(args["chunk_index"]),
+            total_chunks=int(args["total_chunks"]),
+            data_b64=args["data_b64"],
+        )
+        return {
+            "content": [{"type": "text", "text": "Chunk processed"}],
+            "structuredContent": res,
+        }
+
+    if name == "app_get_mcp_logs":
+        payload = {"mcpStatus": engine.ensure_connected(), "mcpLogs": list(engine.mcp.call_logs)[:60]}
+        return {
+            "content": [{"type": "text", "text": f"{len(payload['mcpLogs'])} MCP calls recorded"}],
+            "structuredContent": payload,
+        }
+
+    if name == "app_close_dsn":
+        engine.current_dsn = None
+        engine.current_interface_id = None
+        state = engine.build_ui_state(dsn_path=None, interface_id=None)
+        return {
+            "content": [{"type": "text", "text": "Closed schematic"}],
+            "structuredContent": state,
+        }
+
+    if name == "analyze_dsn_interfaces":
+        board = engine.analyzer.load_schematic(args["dsn_path"])
+        engine.current_dsn = board["path"]
+        ifaces = [{k: v for k, v in i.items() if k != "_cachedTrace"} for i in board["interfaces"]]
+        out = {
+            "filename": board["filename"],
+            "pageCount": board["pageCount"],
+            "soc": f"{board['socRef']} ({board['components'].get(board['socRef'] or '', {}).get('value', '')})",
+            "interfaces": ifaces,
+        }
+        return {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=2)}]}
+
+    if name == "trace_interface_chain":
+        tr = engine.analyzer.get_interface_trace(args["dsn_path"], args["interface_id"])
+        return {"content": [{"type": "text", "text": json.dumps(tr, ensure_ascii=False, indent=2)}]}
+
+    return {
+        "isError": True,
+        "content": [{"type": "text", "text": f"Unknown tool: {name}"}],
+    }
+
+
+def run_mcp_stdio_loop(engine: NetTraceEngine) -> None:
+    tools = build_tool_definitions()
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except Exception:
+            continue
+
+        method = msg.get("method")
+        req_id = msg.get("id")
+        params = msg.get("params") or {}
+
+        # Notifications have no id
+        if req_id is None:
+            continue
+
+        try:
+            if method == "initialize":
+                client_proto = params.get("protocolVersion") or "2024-11-05"
+                result = {
+                    "protocolVersion": client_proto,
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"listChanged": False},
+                    },
+                    "serverInfo": {"name": "nettrace-app", "version": "1.0.0"},
+                }
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": tools}
+            elif method == "resources/list":
+                result = {
+                    "resources": [
+                        {
+                            "uri": APP_URI,
+                            "name": "NetTrace · 原理图链路透视插件",
+                            "description": "交互式原理图对外接口跨页信号链路透视 WebUI",
+                            "mimeType": APP_MIME,
+                            "_meta": {"ui": {"prefersBorder": False}},
+                        }
+                    ]
+                }
+            elif method == "resources/read":
+                uri = params.get("uri", APP_URI)
+                result = {
+                    "contents": [
+                        {
+                            "uri": uri,
+                            "mimeType": APP_MIME,
+                            "text": load_app_html(),
+                            "_meta": {"ui": {"prefersBorder": False}},
+                        }
+                    ]
+                }
+            elif method == "tools/call":
+                t_name = params.get("name", "")
+                t_args = params.get("arguments") or {}
+                result = dispatch_tool_call(engine, t_name, t_args)
+            else:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                }
+                sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
+                continue
+
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": result}
+        except Exception as exc:
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32000, "message": str(exc)},
+            }
+
+        sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+
+def run_http_preview_server(engine: NetTraceEngine, port: int, preload_dsn: str | None = None) -> None:
+    if preload_dsn:
+        engine.build_ui_state(dsn_path=preload_dsn)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            if self.path == "/" or self.path.startswith("/?"):
+                html = load_app_html().encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
+            if self.path == "/healthz":
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_error(404)
+
+        def do_POST(self) -> None:
+            if self.path == "/api/tool":
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                t_name = payload.get("name", "")
+                t_args = payload.get("arguments") or {}
+                res = dispatch_tool_call(engine, t_name, t_args)
+                body = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_error(404)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    sys.stderr.write(f"[NetTrace] Standalone WebUI running at http://127.0.0.1:{port}/\n")
+    sys.stderr.flush()
+    try:
+        srv.serve_forever()
+    finally:
+        engine.mcp.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="NetTrace MCP App & WebUI Server")
+    parser.add_argument("--data-dir", default=str(Path.home() / ".gemini" / "antigravity" / "plugin_data" / "nettrace"))
+    parser.add_argument("--http-port", type=int, default=0, help="Run standalone HTTP WebUI server on given port")
+    parser.add_argument("--preload", default=None, help="Optional .DSN path to preload")
+    args = parser.parse_args()
+
+    engine = NetTraceEngine(Path(args.data_dir))
+    if args.http_port > 0:
+        run_http_preview_server(engine, args.http_port, args.preload)
+    else:
+        try:
+            run_mcp_stdio_loop(engine)
+        finally:
+            engine.mcp.close()
+
+
+if __name__ == "__main__":
+    main()
