@@ -21,8 +21,8 @@
       "schemaVersion": "1.0.0",
       "display": {
         "displayName": {
-          "zh": "NetTrace · 原理图链路透视插件",
-          "en": "NetTrace · Schematic Net Tracer"
+          "zh": "链路透视",
+          "en": "NetTrace"
         },
         "description": {
           "zh": "跨页追踪原理图对外接口至 SoC 的完整信号链路、GPIO 与背光控制，自动标注 ERC 与硬件连接异常。",
@@ -34,8 +34,8 @@
           "id": "nettrace.app",
           "name": "app",
           "displayName": {
-            "zh": "NetTrace 原理图透视",
-            "en": "NetTrace App"
+            "zh": "链路透视",
+            "en": "NetTrace"
           },
           "description": {
             "zh": "NetTrace WebUI 与跨页链路分析工具",

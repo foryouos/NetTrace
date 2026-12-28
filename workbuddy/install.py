@@ -4,16 +4,15 @@
 NetTrace × WorkBuddy 一键安装脚本（Windows）
 
 完成以下动作（幂等，可重复执行）：
-1. 本仓库本身就是 WorkBuddy 本地插件（根目录即 `.codebuddy-plugin/plugin.json` + `mcp.json` +
-   `ai.workbuddy/assets/icon.svg` + `bin/` + `ui/app.html` + `skills/`），约定位于
-   `plugins/marketplaces/workbuddy-plugins-local/nettrace`，脚本只负责把它同步到 `plugins/cache/...`；
+1. 支持从任意 `git clone` 目录直接运行：若仓库不在本地插件市场目录，会自动复制到
+   `plugins/marketplaces/workbuddy-plugins-local/nettrace`，再同步到 `plugins/cache/<version>`；
 2. 注册本地市场并写入客户端安装态（cache / installed_plugins.json / known_marketplaces.json /
    settings.json.enabledPlugins），使插件在重启后随 WorkBuddy 加载；
-3. 把 `nettrace-app` 挂进全局 `mcp.json`（桌面端 strictMcpConfig 会跳过插件自带 MCP，需全局挂载）；
-4. 生成并安装本地 UI 扩展 `extensions-dev/nettrace`（iframe 容器 + 嵌套 WebUI + 访客 SDK + service 守护）；
-5. 写入自启脚本并在服务未运行时拉起后台 WebUI（http://127.0.0.1:18765/）。
+3. 把 `nettrace-app` 挂进全局 `mcp.json` 并登记 `mcp-approvals.json` 信任哈希（使用 WorkBuddy 自带 pythonw，无窗口）；
+4. 生成并安装本地 UI 扩展 `extensions-dev/nettrace`（iframe 容器 + 访客 SDK + 可通过 wb.extensions.invoke 唤醒的 service）；
+5. 清理旧的外部自启脚本；若 18765 未在运行则临时拉起一次（正式生命周期随 WorkBuddy 启停）。
 
-用法（仓库应位于 `~/.workbuddy/plugins/marketplaces/workbuddy-plugins-local/nettrace`）：
+用法（在任意目录执行均可）：
     python workbuddy/install.py
 环境变量：
     WORKBUDDY_CONFIG_DIR   覆盖 ~/.workbuddy
@@ -154,7 +153,20 @@ def find_pythonw(python_exe: str) -> str:
     return str(w) if w.is_file() else python_exe
 
 
+def find_best_python(wb_dir: Path) -> str:
+    """优先使用 WorkBuddy 自带 Python（必定存在、带 pythonw.exe），兜底用 sys.executable。"""
+    base = wb_dir / "binaries" / "python" / "versions"
+    if base.is_dir():
+        for d in sorted(base.iterdir(), key=lambda p: p.name, reverse=True):
+            py = d / "python.exe"
+            if py.is_file():
+                return str(py)
+    return sys.executable or "python"
+
+
 def ensure_server(plugin_src: Path, data_dir: Path, python_exe: str) -> bool:
+    if port_open():
+        return True
     """拉起一次隐藏服务做即时可用；正常生命周期由扩展 service / MCP 托管并绑定 WorkBuddy 父进程。"""
     parent_pid = int(os.environ.get("NETTRACE_PARENT_PID", "0") or "0")
     cmd = [
@@ -173,7 +185,7 @@ def ensure_server(plugin_src: Path, data_dir: Path, python_exe: str) -> bool:
 
 
 def main() -> int:
-    python_exe = sys.executable or "python"
+    python_exe = find_best_python(WB_DIR)
     backup_dir = WB_DIR / "plugins" / ".nettrace-install-backup"
     step(f"WorkBuddy 配置目录: {WB_DIR}")
 
@@ -185,11 +197,12 @@ def main() -> int:
         raise SystemExit(f"未找到 WorkBuddy 插件清单: {REPO / '.codebuddy-plugin' / 'plugin.json'}")
     version = str(src_manifest.get("version", "1.0.0"))
     if REPO.resolve() != plugin_src.resolve():
-        raise SystemExit(
-            "请先把本仓库放到 WorkBuddy 本地插件目录后再执行安装：\n"
-            f"  期望位置: {plugin_src}\n  当前路径: {REPO}"
+        shutil.copytree(
+            REPO, plugin_src, dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "workbuddy", "docs", "antigravity", ".gitignore"),
         )
-    step(f"插件仓库已就位: {plugin_src} (v{version})")
+        step(f"已将仓库从 {REPO} 复制到本地市场目录: {plugin_src}")
+    step(f"插件包已就位: {plugin_src} (v{version})")
 
     # ---- 2. 注册本地市场 ----
     market_manifest_path = market_dir / ".codebuddy-plugin" / "marketplace.json"
@@ -287,7 +300,8 @@ def main() -> int:
 
     print(
         "\n完成 ✅  请彻底退出并重新打开 WorkBuddy，重启后：\n"
-        "  · 左侧「发现 / 更多 → 自定义菜单」里把「NetTrace 原理图透视」拖到左侧栏常驻；\n"
+        "  · 左侧栏原有固定位置会自动显示为「链路透视」和新图标；若是首次安装，在「更多 / 发现 → 自定义菜单」里把「链路透视」拖到左侧栏即可；\n"
+        "  · 也可在对话里直接说「用 NetTrace 分析 xxx.DSN」触发技能与 MCP；\n"
         f"  · 或直接用浏览器打开 http://{HOST}:{PORT}/ ；\n"
         f"  · 后台服务随 WorkBuddy 启停，无 cmd 窗口；备份文件位于 {backup_dir}。"
     )

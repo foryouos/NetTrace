@@ -11,11 +11,28 @@
 
 ## 在 WorkBuddy 中使用
 
-支持把 NetTrace 作为本地侧栏扩展接入 WorkBuddy 桌面端（Windows，实测 5.13.2）：
+支持把 NetTrace 接入 WorkBuddy 桌面端侧栏（Windows，实测 5.13.2），侧栏入口名为 **「链路透视」**。
 
-```powershell
-python workbuddy/install.py
+**方式一：交给 WorkBuddy AI 一键部署（推荐）**
+
+把仓库 clone 到任意目录后，直接对 WorkBuddy 说一句话即可（脚本可重复执行、幂等）：
+
+> 帮我运行 `<仓库路径>/workbuddy/install.py` 安装 NetTrace 插件，装完告诉我下一步怎么启用。
+
+**方式二：手动执行脚本**
+
+```bash
+git clone https://github.com/foryouos/NetTrace.git
+python NetTrace/workbuddy/install.py
 ```
 
-安装后彻底重启 WorkBuddy，在左侧「发现 → 自定义菜单」把「NetTrace 原理图透视」拖到左侧栏即可常驻打开。
+脚本会自动：复制插件包到本地市场与缓存 → 注册插件与全局 MCP（含 `mcp-approvals.json` 信任）→ 安装 `extensions-dev/nettrace` 侧栏扩展。
+若本机未安装 `universal-netlist` 解析引擎，首次解析原理图时会自动按官方安装脚本下载，无需手动预装。
+
+**安装后启用（仅需一次）**
+
+1. **彻底退出并重新打开 WorkBuddy**；
+2. 首次安装：在左侧「更多 / 发现 → 自定义菜单」找到 **「链路透视」** 拖到左侧栏即可常驻（升级改名后原固定位置会自动保留并显示新名称与图标）；
+3. 点击「链路透视」即可打开面板；也可以在对话中拖入 `.DSN` 或说「用 NetTrace 分析 xxx.DSN」调用技能。
+
 适配细节与踩坑记录见 [docs/WORKBUDDY.md](docs/WORKBUDDY.md)。
