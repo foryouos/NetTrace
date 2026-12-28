@@ -35,8 +35,9 @@ workbuddy/
 │   ├── mcp.json
 │   └── skills/nettrace/SKILL.md
 └── extension/                     # 本地 UI 扩展源码
-    ├── extension.json
+    ├── extension.json             # ui.entry(iframe) + service(fork 后台服务)
     ├── distribution.request.json
+    ├── server/index.cjs           # 随 WorkBuddy 启停的守护：拉起/守护 18765 WebUI
     └── ui/index.html
 ```
 
@@ -122,7 +123,19 @@ because strictMcpConfig is enabled`。桌面端所有会话都走 strict 模式�
   并把 stdout/stderr 尾部拼进异常；`install.py` 启动服务时使用 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP |
   CREATE_BREAKAWAY_FROM_JOB`，避免服务进程被父作业对象限制再拉起 universal-netlist 子进程。
 
-### 10. 定位问题的日志位置
+### 10. 重启 WorkBuddy 后整个页面白屏：后台服务要随 WorkBuddy 启停
+
+- 现象：Windows 登录后第一次正常（自启 VBS 拉起了 18765），但**只重启 WorkBuddy** 后左侧栏点开是白屏。
+  原因：服务是手工/分离方式启动的，WorkBuddy 退出时会连带回收其进程树，而 VBS 只在登录时跑一次，
+  18765 无人监听，扩展页里的 `<iframe src="http://127.0.0.1:18765/">` 直接白屏。
+- 修复：给 UI 扩展声明 `service`（`extension.json` 增加 `"service": {"entry": "./server/index.cjs", "process": "fork"}`），
+  `server/index.cjs` 导出 `activate(wb)`：按 `<WorkBuddy>/binaries/python` 与插件缓存路径拉起
+  `nettrace_server.py --http-port 18765`，端口已占用则复用；子进程退出后 1.5 s 自动重启；`dispose()` 时结束子进程。
+  日志写在 `plugins/data/nettrace-workbuddy-plugins-local/service.log`。
+- 结果：后台服务的生命周期跟随 WorkBuddy；dev 扩展 `allowService` 为 true，无需签名。
+  VBS 开机自启保留作为兜底（不冲突：端口已被占用时服务入口直接复用）。
+
+### 11. 定位问题的日志位置
 
 - `~/.workbuddy/logs/<date>/*.log`：`[PluginLoaderManager]`、`[MCPExtensionLoader]` 观察插件加载；
 - `~/.workbuddy/logs/daemon.log`：`scope: daemon-server:WBBridge` 的 `[ext-scan]` 行，列出扫描根

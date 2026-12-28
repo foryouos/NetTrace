@@ -120,6 +120,8 @@ def install_extension(ext_dir: Path, plugin_src: Path, data_dir: Path) -> bool:
     shutil.copy2(src / "distribution.request.json", ext_dir / "distribution.request.json")
     shutil.copy2(src / "ui" / "index.html", ext_dir / "ui" / "index.html")
     shutil.copy2(REPO / "assets" / "logo.svg", ext_dir / "assets" / "icon.svg")
+    (ext_dir / "server").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src / "server" / "index.cjs", ext_dir / "server" / "index.cjs")
     if sdk_src:
         shutil.copy2(sdk_src, ext_dir / "ui" / "wb.js")
         return True
