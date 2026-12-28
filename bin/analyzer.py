@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
@@ -820,19 +820,35 @@ class SchematicAnalyzer:
         expanded_bridges: set[str] = set()
         upstream_lanes: list[dict[str, Any]] = []
 
+        # 记录每个桥片被当前接口链路进入的引脚集合（用于多通道芯片通道/端口筛选）
+        entry_pins_by_chip: dict[str, set[str]] = defaultdict(set)
+        for ln in lanes:
+            br = ln.get("bridgeRef")
+            mm = re.match(r"Pin\s+(\S+)\s*\(", ln.get("bridgeRightPin") or "")
+            if br and mm:
+                entry_pins_by_chip[br].add(mm.group(1))
+
         while bridge_queue:
             bref = bridge_queue.pop(0)
             if bref in expanded_bridges:
                 continue
             expanded_bridges.add(bref)
+            if bref not in middle_chips:
+                self._register_middle_chip(middle_chips, bref, comps, roles, pagemap, visited_pages)
 
             new_up_lanes, newly_found_bridges = self._trace_bridge_upstream(
-                bref, expanded_bridges, conn_refs, board, visited_pages, middle_chips, esd_blocks, gpio_summary, seen_gpios, add_erc
+                bref, expanded_bridges, conn_refs, board, visited_pages, middle_chips, esd_blocks,
+                gpio_summary, seen_gpios, add_erc, entry_pins_by_chip,
             )
             upstream_lanes.extend(new_up_lanes)
             for nb in newly_found_bridges:
                 if nb not in expanded_bridges and nb not in bridge_queue and len(expanded_bridges) < 6:
                     bridge_queue.append(nb)
+
+        # Step 2.5: 按当前接口整理转换芯片（相关通道、供电、BSP 控制脚、剪枝与排序）
+        self._enrich_middle_chips(
+            middle_chips, lanes, upstream_lanes, board, conn_refs, visited_pages, gpio_summary, seen_gpios, add_erc
+        )
 
         # Step 3: Check official universal-netlist ERC findings relevant to all components/nets in this interface chain!
         involved_refs = set(conn_refs) | set(middle_chips.keys()) | set(esd_blocks.keys())
@@ -973,6 +989,20 @@ class SchematicAnalyzer:
             role_badge = "电容触控主控芯片"
         elif "RS0104" in u or "RS0204" in u:
             role_badge = "4位双向电平转换芯片"
+        elif "ASW3742" in u or ("MUX" in u and "SWITCH" in u) or ("2:1" in u and "SWITCH" in u):
+            role_badge = "高速信号开关 / 2:1 Mux"
+        elif "EJ899" in u or ("6:4" in u and "MUX" in u):
+            role_badge = "USB-C PD / 6:4 Mux"
+        elif "MT6637" in u or "WIFI" in u or "WLAN" in u:
+            role_badge = "Wi-Fi/BT 无线模块"
+        elif "DPX" in u or "SAW" in u or "SAFQA" in u:
+            role_badge = "SAW 滤波器 / 双工器"
+        elif "MXDLN" in u:
+            role_badge = "GNSS 低噪声放大器 (LNA)"
+        elif "LC79H" in u:
+            role_badge = "GNSS 定位模块"
+        elif "PN7220" in u or "NFC" in u:
+            role_badge = "NFC 控制器"
         elif "AMP" in u or "EMA2011" in u or "AD51652" in u:
             role_badge = "Class-D 音频功放"
 
@@ -1277,6 +1307,13 @@ class SchematicAnalyzer:
         soc_ref = board["socRef"]
         pmic_refs = set(board["pmicRefs"])
 
+        # A power rail itself is never a GPIO control signal (prevents e.g. VDD5/+5V_SYS leaking into control traces)
+        if not start_net or start_net == "NC" or is_ground_net(start_net):
+            return None
+        s_deg = sum(len(ps) for ps in nets.get(start_net, {}).values())
+        if is_global_power_rail(start_net, s_deg) or re.match(r"^(?:\+?V\d|V\d|VCC|VDD|VBUS|VBAT|PWR)", str(start_net).upper()):
+            return None
+
         queue: list[tuple[str, list[dict[str, Any]], list[str]]] = [(start_net, [], [])]
         visited = {start_net}
 
@@ -1342,32 +1379,8 @@ class SchematicAnalyzer:
                     # Support BOTH:
                     # 1) Inverting/Driver NMOS stage (Source=GND, signal traces Drain -> Gate)
                     # 2) Bidirectional Pass-Gate NMOS level shifter (Gate=1.8V/3.3V supply rail, signal passes Drain <-> Source!)
-                    for pn in pins:
-                        pname = str(c_pins.get(pn, {}).get("name", "")).upper()
-                        next_nets: list[str] = []
-                        if len(c_pins) == 6:
-                            # Dual NMOS 2N7002DW: ch1=(S1=1, G1=2, D1=6), ch2=(S2=4, G2=5, D2=3)
-                            if pn == "6":
-                                next_nets.extend([c_pins.get("2", {}).get("net", ""), c_pins.get("1", {}).get("net", "")])
-                            elif pn == "1":
-                                next_nets.append(c_pins.get("6", {}).get("net", ""))
-                            elif pn == "3":
-                                next_nets.extend([c_pins.get("5", {}).get("net", ""), c_pins.get("4", {}).get("net", "")])
-                            elif pn == "4":
-                                next_nets.append(c_pins.get("3", {}).get("net", ""))
-                        else:
-                            g_net = next((gi.get("net", "") for gp, gi in c_pins.items() if str(gi.get("name", "")).upper() == "G" or (not gi.get("name") and gp == "1")), "")
-                            s_net = next((si.get("net", "") for sp, si in c_pins.items() if str(si.get("name", "")).upper() == "S" or (not si.get("name") and sp == "2")), "")
-                            d_net = next((di.get("net", "") for dp, di in c_pins.items() if str(di.get("name", "")).upper() in {"D", "D1"} or (not di.get("name") and dp in {"3", "5"})), "")
-                            if pname in {"D", "D1", ""} or pn in {"3", "5"}:
-                                if g_net:
-                                    next_nets.append(g_net)
-                                if s_net and not is_ground_net(s_net):
-                                    next_nets.append(s_net)
-                            elif pname == "S" or pn == "2":
-                                if d_net:
-                                    next_nets.append(d_net)
-
+                    next_nets = self._mosfet_next_nets(c_pins, pins)
+                    if True:
                         for n_cand in next_nets:
                             if not n_cand or n_cand in visited or is_ground_net(n_cand) or n_cand == "NC":
                                 continue
@@ -1376,8 +1389,8 @@ class SchematicAnalyzer:
                                 continue
                             visited.add(n_cand)
                             visited_pages.add(self._page_code_of(ref, pagemap))
-                            queue.append((n_cand, passives, mosfets + [ref]))
-                elif r_role == "bridge_ic" and "RS0104" in comps[ref].get("value", "").upper() or "74LVC" in comps[ref].get("value", "").upper():
+                            queue.append((n_cand, passives, mosfets + ([] if ref in mosfets else [ref])))
+                elif r_role == "bridge_ic" and self._is_level_translator(comps[ref]):
                     # Dedicated level translator IC
                     for op, oinfo in c_pins.items():
                         onet = oinfo.get("net", "")
@@ -1429,16 +1442,18 @@ class SchematicAnalyzer:
         is_bl_sig = any(k in u_sig for k in ["BL_EN", "BLKEN", "BL_PWM", "PWM_DIM", "BKLT"])
         is_hpd_sig = "HPD" in u_sig or "CONFIG" in u_sig or "SENSE" in u_sig or "SENSOR" in u_sig
 
-        # Traverse series AC-coupling caps, series resistors, beads, common-mode chokes toward SoC or Bridge IC
-        queue: list[tuple[str, list[dict[str, Any]]]] = [(net, [])]
+        # Traverse series AC-coupling caps, series resistors, beads, common-mode chokes and discrete MOSFET
+        # level-shift / driver circuits toward SoC or Bridge IC (GPIO control circuits are part of the chain!)
+        queue: list[tuple[str, list[dict[str, Any]], list[str]]] = [(net, [], [])]
         visited = {net}
         hit_soc = None
         hit_bridge = None
         final_passives: list[dict[str, Any]] = []
+        chain_mosfets: list[str] = []
         end_net = net
 
         while queue:
-            cur_net, passives = queue.pop(0)
+            cur_net, passives, mosfets = queue.pop(0)
             self._collect_esd_on_net(cur_net, lane_id, comps, nets, roles, esd_blocks, add_erc)
 
             # Direct hit on SoC or PMIC?
@@ -1448,6 +1463,7 @@ class SchematicAnalyzer:
                     pname = comps[host_ref]["pins"].get(ball, {}).get("name", ball)
                     hit_soc = {"hostRef": host_ref, "ball": ball, "pinName": pname, "net": cur_net}
                     final_passives = passives
+                    chain_mosfets = mosfets
                     end_net = cur_net
                     break
             if hit_soc:
@@ -1463,12 +1479,13 @@ class SchematicAnalyzer:
                     self._register_middle_chip(middle_chips, ref, comps, roles, pagemap, visited_pages)
                     hit_bridge = {"refdes": ref, "pin": pn, "pinName": pname, "net": cur_net}
                     final_passives = passives
+                    chain_mosfets = mosfets
                     end_net = cur_net
                     break
             if hit_bridge:
                 break
 
-            if len(passives) >= 3:
+            if len(passives) + len(mosfets) >= 4:
                 continue
 
             # Step across series 2-pin passives (AC cap, 0-1K series resistor, bead, inductor, copper short) or 4-pin CM choke!
@@ -1504,7 +1521,7 @@ class SchematicAnalyzer:
                                 "kind": r_role,
                                 "value": comps[ref].get("value", ""),
                                 "polaritySwap": pol_swap,
-                            }]))
+                            }], mosfets))
 
                 elif r_role == "cm_choke" and len(c_pins) == 4:
                     # Common-mode choke: determine coupled pass-through pin (usually 1<->2 and 4<->3, or 1<->4 and 2<->3)
@@ -1532,11 +1549,30 @@ class SchematicAnalyzer:
                                 "kind": "cm_choke",
                                 "value": comps[ref].get("value", ""),
                                 "polaritySwap": pol_swap,
-                            }]))
+                            }], mosfets))
+
+                elif r_role == "mosfet" and len(c_pins) in {3, 5, 6}:
+                    # Discrete MOSFET GPIO circuit: pass-gate level shifter (HPD / CONFIG strap) or inverting driver
+                    for n_cand in self._mosfet_next_nets(c_pins, pins):
+                        if n_cand in visited or is_ground_net(n_cand) or n_cand == "NC":
+                            continue
+                        cand_deg = sum(len(ps) for ps in nets.get(n_cand, {}).values())
+                        if is_global_power_rail(n_cand, cand_deg) or is_any_power_net(n_cand, cand_deg):
+                            continue
+                        visited.add(n_cand)
+                        visited_pages.add(self._page_code_of(ref, pagemap))
+                        queue.append((n_cand, passives, mosfets + ([] if ref in mosfets else [ref])))
 
         # If neither SoC nor Bridge was hit via pure passives, check MOSFET level-shifter / driver chain (like BL_ENABLE -> Q36 -> Q37 -> GPIO15, BL_PWM_DIM -> Q40 -> Q41 -> DISP_PWM0, CONFIG2 -> Q20 -> GPIO04, BOX_CTLOUT1 -> Q9 -> ... -> GPIO)!
         shifter_info = None
         gpio_pill = None
+        if chain_mosfets and (hit_soc or hit_bridge):
+            m_vals = comps[chain_mosfets[0]].get("value", "NMOS")
+            shifter_info = {
+                "refs": chain_mosfets,
+                "label": f"{'+'.join(chain_mosfets)} · {m_vals}",
+                "mode": "MOSFET GPIO 控制/电平转换电路",
+            }
         if not hit_soc and not hit_bridge:
             ctrl_trace = self._trace_control_to_soc(net, set(conn_refs), board, visited_pages)
             if ctrl_trace:
@@ -1627,6 +1663,239 @@ class SchematicAnalyzer:
                 return pb
         return pa
 
+    @staticmethod
+    def _mosfet_next_nets(c_pins: dict[str, dict[str, Any]], pins: list[str]) -> list[str]:
+        """Signal nets reachable through a discrete MOSFET (inverting driver / pass-gate level shifter / dual NMOS).
+
+        For a 3/5-pin single MOSFET any other pin of the channel can carry the signal (G<->D inverter,
+        D<->S pass-gate). For a 6-pin dual NMOS the two channels are kept separate:
+        dual 2N7002DW convention chA=(G1=5, S1=4, D1=3), chB=(G2=2, S2=1, D2=6).
+        """
+        out: list[str] = []
+        for pn in pins:
+            if len(c_pins) == 6:
+                if pn in {"5", "4", "3"}:
+                    others = ["5", "4", "3"]
+                elif pn in {"2", "1", "6"}:
+                    others = ["2", "1", "6"]
+                else:
+                    continue
+                for op in others:
+                    if op != pn:
+                        out.append(c_pins.get(op, {}).get("net", ""))
+            else:
+                for op, oi in c_pins.items():
+                    if op != pn:
+                        out.append(oi.get("net", ""))
+        seen: set[str] = set()
+        res: list[str] = []
+        for n in out:
+            if n and n != "NC" and not is_ground_net(n) and n not in seen:
+                seen.add(n)
+                res.append(n)
+        return res
+
+    # =========================================================================
+    # Interface-relevance & multi-function chip channel filtering helpers
+    # =========================================================================
+    _CTRL_NAME_RE = re.compile(
+        r"(?:^|[_\W])("
+        r"EN|ENABLE|SHDN|SD_?|STBY|STANDBY|SLEEP|WAKE|WAKEUP|VEN|FORCEOFF|FORCEON|"
+        r"RST|RESET|RSTB|RESETB|NRST|MRST|PWDN|PDN|PD#|"
+        r"MODE|SEL\d?|CFG|BOOT|TEST|INT|IRQ|INTB|ALERT|FAULT|PGOOD|HPD|OE|NOE|SUSPEND#?|"
+        r"CS#?|SCL|SDA|SMB|MDC|MDIO|GPIO\d*|SI\d|SO\d|SPI\w*|ACT#|WP#|HOLD#|RDY|READY|PWRDN"
+        r")(?:$|[_\W\d#])",
+        re.I,
+    )
+
+    @classmethod
+    def _pin_is_ctrl(cls, pname: str, net: str = "") -> bool:
+        nm = str(pname or "").upper()
+        un = str(net or "").upper()
+        # AUX/SBU data pairs sometimes carry SCL/SDA pin names (e.g. ASW3742 SCL/SDA = DP AUX)
+        if re.match(r"^(SCL|SDA)(\d+|_[AB])?$", nm) and any(k in un for k in ("AUX", "SBU")):
+            return False
+        if cls._CTRL_NAME_RE.search(nm):
+            return True
+        if re.search(r"(?:^|[_\W])(EN|RST|RESET|SHDN|PWDN|FORCEOFF|SEL\d?)(?:$|[_\W\d])", un):
+            return True
+        return False
+
+    @staticmethod
+    def _pin_is_power(pinfo: dict[str, Any], net: str, board: dict[str, Any]) -> bool:
+        if not net or net == "NC" or is_ground_net(net):
+            return False
+        if str(pinfo.get("type", "")).lower() == "power":
+            return True
+        nm = str(pinfo.get("name") or "").upper()
+        if re.match(r"^(VCC\w*|VDD\w*|VDDA\w*|VDDIO\w*|AVDD\w*|DVDD\w*|IOVDD\w*|VIN\w*|VBAT\w*|VBUS\w*|VCONN\w*|VPP|VREF\w*|REG_OUT|V5|V3|V33|V18|V12|VIO\w*|VM)$", nm):
+            return True
+        deg = sum(len(v) for v in board["nets"].get(net, {}).values())
+        un = net.upper()
+        if is_any_power_net(net, deg) and not re.search(r"(EN|CTRL|FAULT|SENSE|DET|STATUS|OK|PG|RST|RESET)$", un):
+            return True
+        if re.match(r"^(\+?\d+V\d*|\+V|VBUS|VBAT|VCC|VDD)", un):
+            return True
+        return False
+
+    @classmethod
+    def _ctrl_role(cls, pname: str, net: str = "") -> str | None:
+        if not cls._pin_is_ctrl(pname, net):
+            return None
+        pn = str(pname or "").upper()
+        if re.search(r"(RST|RESET|NRST|MRST|PWDN|PDN|PD#)", pn):
+            return "reset"
+        if re.search(r"(FORCEOFF|FORCEON|SHDN|SD_?$|STBY|STANDBY|SLEEP|WAKE|WAKEUP|VEN|SUSPEND|^EN$|ENABLE|^EN\d|_EN|OE|NOE)", pn):
+            return "enable"
+        if re.search(r"(INT|IRQ|ALERT|FAULT|PGOOD|HPD|RDY|READY)", pn):
+            return "irq"
+        if re.search(r"(MODE|SEL|CFG|BOOT|TEST|ADDR|STRAP)", pn):
+            return "mode"
+        if re.search(r"(SCL|SDA|SMB|MDC|MDIO|SPI|CS#?|SCK|SI\d|SO\d|ACT#|SI\d)", pn):
+            return "config"
+        return "control"
+
+    @staticmethod
+    def _is_level_translator(comp: dict[str, Any]) -> bool:
+        pins = comp.get("pins", {})
+        if len(pins) > 40 or len(pins) < 4:
+            return False
+        u = f"{comp.get('value', '')} {comp.get('description', '')}".upper()
+        keys = ["RS0104", "RS0204", "74LVC", "74HC", "74AUP", "74AXP", "TXB", "TXS", "PCA9306",
+                "LSF", "SN74", "LEVEL", "VOLTAGE-LEVEL", "SHIFTER", "TRANSLATOR"]
+        return any(k in u for k in keys)
+
+    @staticmethod
+    def _channel_groups(comp: dict[str, Any]) -> tuple[str, dict[str, set[str]], set[str]] | None:
+        """Identify multi-port / multi-channel pin groups on a bridge chip.
+
+        Returns (kind, groups, common_pins) or None:
+          - ("mux",  {"A": {...}, "B": {...}}, common)          A/B selectable port groups (ASW3742 etc.)
+          - ("hub",  {"0": {...}, "1": {...}, ...}, common)     repeated downstream port pairs (DMn/DPn)
+          - ("chan", {"1": {...}, "2": {...}}, common)          multi-channel level translators (A1/B1 pairs)
+        """
+        pins = comp.get("pins", {})
+        if not pins:
+            return None
+        # 1) Mux A/B groups
+        ga, gb = set(), set()
+        for pn, pi in pins.items():
+            nm = str(pi.get("name") or pn).upper()
+            if re.search(r"^(HPD|CEC)", nm):
+                continue  # per-port status/CEC sideband, not part of the high-speed channel group
+            if re.search(r"(?:[+-]|_)A$", nm):
+                ga.add(pn)
+            elif re.search(r"(?:[+-]|_)B$", nm):
+                gb.add(pn)
+        if len(ga) >= 2 and len(gb) >= 2:
+            return ("mux", {"A": ga, "B": gb}, set(pins.keys()) - ga - gb)
+        # 2) Hub repeated DMn/DPn pairs
+        hub: dict[str, set[str]] = {}
+        for pn, pi in pins.items():
+            nm = str(pi.get("name") or pn).upper()
+            m = re.match(r"^(?:DM|DP|DN|D)(\d+)[+-]?$", nm)
+            if m:
+                hub.setdefault(m.group(1), set()).add(pn)
+        hub_pairs = {k: v for k, v in hub.items() if len(v) >= 2}
+        if len(hub_pairs) >= 3:
+            used = set().union(*hub_pairs.values())
+            return ("hub", hub_pairs, set(pins.keys()) - used)
+        # 3) Multi-channel level translator A1..An / B1..Bn
+        chans: dict[str, set[str]] = {}
+        for pn, pi in pins.items():
+            nm = str(pi.get("name") or pn).upper()
+            m = re.match(r"^[AB](\d+)$", nm)
+            if m:
+                chans.setdefault(m.group(1), set()).add(pn)
+        if len(chans) >= 2:
+            used = set().union(*chans.values())
+            return ("chan", chans, set(pins.keys()) - used)
+        return None
+
+    def _probe_data_reaches_soc(self, start_net: str, exclude_refs: set[str], board: dict[str, Any]) -> bool:
+        """BFS across 2-pin passives / common-mode chokes only; returns True if SoC/PMIC is directly reachable
+        without passing through another bridge IC."""
+        comps = board["components"]
+        nets = board["nets"]
+        roles = board["roles"]
+        soc_ref = board["socRef"]
+        pmic_refs = set(board["pmicRefs"])
+        hosts = ([soc_ref] if soc_ref else []) + list(pmic_refs)
+        queue = [start_net]
+        visited = {start_net}
+        while queue:
+            cur = queue.pop(0)
+            for host in hosts:
+                if host and host in nets.get(cur, {}):
+                    return True
+            for r, rpins in nets.get(cur, {}).items():
+                if r in exclude_refs:
+                    continue
+                role = roles.get(r)
+                c_pins = comps.get(r, {}).get("pins", {})
+                if role in {"res", "cap", "bead", "ind", "short", "fuse"} and len(c_pins) == 2:
+                    if role in {"res", "cap"} and self._is_pullup_resistor_to_rail(r, cur, comps, nets):
+                        continue
+                    for op, oi in c_pins.items():
+                        on = oi.get("net", "")
+                        if on and on not in visited and not is_ground_net(on) and on != "NC":
+                            visited.add(on)
+                            queue.append(on)
+                elif role == "cm_choke" and len(c_pins) == 4 and rpins:
+                    out_p = self._choke_partner_pin(c_pins, rpins[0])
+                    if out_p and out_p in c_pins:
+                        on = c_pins[out_p].get("net", "")
+                        if on and on not in visited and not is_ground_net(on) and on != "NC":
+                            visited.add(on)
+                            queue.append(on)
+        return False
+
+    @staticmethod
+    def _parse_voltage(net: str) -> str:
+        u = (net or "").upper()
+        m = re.search(r"(\d{1,2})V(\d)", u)
+        if m:
+            return f"{m.group(1)}.{m.group(2)}V"
+        m = re.search(r"(\d{1,2})[P.](\d)V", u)
+        if m:
+            return f"{m.group(1)}.{m.group(2)}V"
+        m = re.search(r"(\d{1,2})V", u)
+        if m:
+            return f"{m.group(1)}V"
+        if "VBUS" in u:
+            return "5V"
+        if "VBAT" in u:
+            return "VBAT"
+        return ""
+
+    def _fixed_level_note(self, net: str, board: dict[str, Any], exclude_refs: tuple[str, ...] = ()) -> tuple[str, str] | None:
+        comps = board["components"]
+        nets = board["nets"]
+        roles = board["roles"]
+        # A strap is only "fixed" when nothing active / external shares the net (no MOSFET, bridge, connector, SoC, regulator)
+        for r in nets.get(net, {}):
+            if r in exclude_refs:
+                continue
+            if roles.get(r) in {"mosfet", "bridge_ic", "connector", "soc", "pmic", "regulator", "switch",
+                               "transformer", "diode", "esd_diode", "esd_array", "crystal", "fuse", "mechanical"}:
+                return None
+        for r, rpins in nets.get(net, {}).items():
+            if roles.get(r) != "res":
+                continue
+            c_pins = comps.get(r, {}).get("pins", {})
+            if len(c_pins) != 2:
+                continue
+            other = [oi.get("net", "") for op, oi in c_pins.items() if oi.get("net") != net]
+            if not other:
+                continue
+            on = other[0]
+            if is_ground_net(on):
+                return ("fixed_low", f"{r} ({comps[r].get('value', '')}) 下拉至 GND")
+            deg = sum(len(v) for v in nets.get(on, {}).values())
+            if is_global_power_rail(on, deg) or is_any_power_net(on, deg):
+                return ("fixed_high", f"{r} ({comps[r].get('value', '')}) 上拉至 {on}")
+        return None
+
     def _trace_bridge_upstream(
         self,
         bref: str,
@@ -1639,8 +1908,18 @@ class SchematicAnalyzer:
         gpio_summary: list[dict[str, Any]],
         seen_gpios: set[str],
         add_erc: Any,
+        entry_pins_by_chip: dict[str, set[str]] | None = None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
-        """Trace upstream pins of an intermediate Bridge/Hub/PHY/Controller IC back to SoC, Regulators, Crystals, or upstream Bridges."""
+        """Trace upstream pins of an intermediate Bridge/Hub/PHY/Controller IC back to SoC, Regulators, Crystals, or upstream Bridges.
+
+        Interface-relevance rules:
+        - Multi-port chips (Mux A/B groups, Hub DMn/DPn ports, multi-channel translators An/Bn) only trace the
+          port/channel actually entered by the currently selected interface (+ common/uplink pins).
+        - Control/config/reset pins only trace to SoC/PMIC GPIO (never hop sideways into a neighbouring bridge).
+        - Power pins are handled as supply rails only (never treated as GPIO control signals).
+        - Data pins that directly reach SoC suppress sibling bridge-hops (prevents Hub other downstream ports
+          pulling in other interfaces' chips).
+        """
         comps = board["components"]
         nets = board["nets"]
         roles = board["roles"]
@@ -1654,17 +1933,72 @@ class SchematicAnalyzer:
         newly_found_bridges: list[str] = []
         seen_up_nets: set[str] = set()
 
-        for pn, pinfo in sorted(bpins.items(), key=lambda x: pin_sort_key(x[0])):
+        # ---- channel / port group filtering for multi-function chips ----
+        entry_pins = set(entry_pins_by_chip.get(bref, set())) if entry_pins_by_chip else set()
+        skip_pins: set[str] = set()
+        cg = self._channel_groups(bcomp)
+        if cg and entry_pins:
+            gkind, groups, common = cg
+            if gkind == "mux":
+                hit_groups = {g for g, ps in groups.items() if ps & entry_pins}
+                if len(hit_groups) == 1:
+                    active = next(iter(hit_groups))
+                    allowed = set(groups[active]) | set(common)
+                    for g, ps in groups.items():
+                        if g != active:
+                            skip_pins |= ps
+                    _ = allowed
+            elif gkind == "hub":
+                hit_ch = {ch for ch, ps in groups.items() if ps & entry_pins}
+                if hit_ch:
+                    uplink = set(groups.get("0", set()))
+                    for ch, ps in groups.items():
+                        if any(re.search(r"(UP|UPSTREAM|UPLINK)", str(bpins.get(p, {}).get("name", "")).upper()) for p in ps):
+                            uplink |= ps
+                    allowed = set(common) | uplink
+                    for ch in hit_ch:
+                        allowed |= groups[ch]
+                    skip_pins = set(bpins.keys()) - allowed
+            elif gkind == "chan":
+                hit_ch = {ch for ch, ps in groups.items() if ps & entry_pins}
+                if hit_ch:
+                    allowed = set(common)
+                    for ch in hit_ch:
+                        allowed |= groups[ch]
+                    skip_pins = set(bpins.keys()) - allowed
+
+        # ---- classify pins first ----
+        pin_rows = sorted(bpins.items(), key=lambda x: pin_sort_key(x[0]))
+        power_pin_ids: set[str] = set()
+        ctrl_pin_ids: set[str] = set()
+        probe_data_pins: list[tuple[str, str]] = []
+        for pn, pinfo in pin_rows:
             net = pinfo.get("net", "NC")
-            pname = pinfo.get("name", pn)
+            pname = pinfo.get("name", pn) or pn
+            if not net or net == "NC" or is_ground_net(net):
+                continue
+            if self._pin_is_power(pinfo, net, board):
+                power_pin_ids.add(pn)
+            elif self._pin_is_ctrl(pname, net):
+                ctrl_pin_ids.add(pn)
+            elif pn not in skip_pins:
+                probe_data_pins.append((pn, net))
+
+        data_soc_pins: set[str] = set()
+        exclude_set = {bref} | set(expanded_bridges) | set(conn_refs)
+        for pn, net in probe_data_pins:
+            if self._probe_data_reaches_soc(net, exclude_set, board):
+                data_soc_pins.add(pn)
+
+        for pn, pinfo in pin_rows:
+            net = pinfo.get("net", "NC")
+            pname = pinfo.get("name", pn) or pn
             if not net or net == "NC" or is_ground_net(net) or net in seen_up_nets:
                 continue
-
-            # Skip nets already facing the downstream connector or already-expanded bridges
             if any(r in nets.get(net, {}) for r in conn_refs):
                 continue
 
-            # Check crystal attached to bridge IC!
+            # Crystal attached to bridge IC
             for r in nets.get(net, {}):
                 if roles.get(r) == "crystal":
                     middle_chips[bref]["crystal"] = f"{r} · {comps[r].get('value', 'XTAL')}"
@@ -1673,10 +2007,10 @@ class SchematicAnalyzer:
             if net in seen_up_nets:
                 continue
 
-            # Check dedicated LDO / Regulator powering this bridge IC (e.g., U11 1.8V LDO -> FB16 -> EDP1_VDD1P8 -> U21 CS5523!)
-            net_deg = sum(len(v) for v in nets.get(net, {}).values())
-            if pinfo.get("type") == "power" or is_any_power_net(net, net_deg):
+            # ---- 1) Power pins: supply rail only ----
+            if pn in power_pin_ids:
                 seen_up_nets.add(net)
+                net_deg = sum(len(v) for v in nets.get(net, {}).values())
                 if not is_global_power_rail(net, net_deg):
                     pwr_ln = self._trace_power_net(
                         f"up_{bref}_pwr_{len(up_lanes)+1}",
@@ -1692,15 +2026,77 @@ class SchematicAnalyzer:
                     )
                     if pwr_ln.get("regulator") or pwr_ln.get("socPin"):
                         pwr_ln["targetBridgeRef"] = bref
+                        pwr_ln["bridgeLeftPin"] = f"Pin {pn} ({pname})"
                         up_lanes.append(pwr_ln)
                 continue
 
-            # Trace signal upstream across series passives / chokes / shifters to SoC or another upstream Bridge (e.g. SP3243 -> CP2102N -> FE8.1 Hub -> SoC!)
+            # ---- 2) Control / config / reset pins: only trace to SoC/PMIC GPIO ----
+            if pn in ctrl_pin_ids:
+                seen_up_nets.add(net)
+                ctrl_tr = self._trace_control_to_soc(net, {bref} | set(conn_refs), board, visited_pages)
+                if not ctrl_tr:
+                    continue
+                hit_soc = ctrl_tr["socPin"]
+                role = self._ctrl_role(pname, net) or "control"
+                gpio_tag = ctrl_tr["gpioTag"]
+                sub_map = {
+                    "enable": f"{bref} 使能/电源控制",
+                    "reset": f"{bref} 硬件复位 (RST)",
+                    "irq": f"{bref} 中断/状态上报",
+                    "mode": f"{bref} 模式/通道选择",
+                    "config": f"{bref} 配置总线 ({pname})",
+                }
+                sub = sub_map.get(role, f"{bref} 控制引脚")
+                lane_id = f"up_{bref}_{len(up_lanes)+1}"
+                lcol = "amber" if role in ("enable", "reset") else ("green" if role == "mode" else "purple")
+                gpio_pill = {
+                    "gpio": gpio_tag,
+                    "ball": hit_soc["ball"],
+                    "net": hit_soc["net"],
+                    "label": f"{gpio_tag} ({hit_soc['ball']}) · {hit_soc['net']}",
+                    "sublabel": sub,
+                }
+                if gpio_tag not in seen_gpios:
+                    seen_gpios.add(gpio_tag)
+                    gpio_summary.append({
+                        "gpio": gpio_tag,
+                        "ball": hit_soc["ball"],
+                        "net": hit_soc["net"],
+                        "targetNet": net,
+                        "role": sub,
+                        "detail": f"{hit_soc['hostRef']}.{hit_soc['ball']} → {bref}.{pn} ({pname})",
+                        "laneId": lane_id,
+                        "color": lcol,
+                    })
+                up_lanes.append({
+                    "id": lane_id,
+                    "category": "gpio" if role in ("enable", "reset", "mode") else "ctrl",
+                    "color": lcol,
+                    "polarity": None,
+                    "targetBridgeRef": bref,
+                    "bridgeLeftPin": f"Pin {pn} ({pname})",
+                    "netRight": net,
+                    "upstreamBridge": None,
+                    "socPin": hit_soc,
+                    "inlinePassives": ctrl_tr.get("passives", []),
+                    "shifter": ctrl_tr.get("shifter"),
+                    "gpioPill": gpio_pill,
+                    "ctrlRole": role,
+                    "ctrlName": pname,
+                })
+                continue
+
+            # ---- 3) Unselected channels of multi-port/multi-channel chip ----
+            if pn in skip_pins:
+                continue
+
+            # ---- 4) Data / normal signal pins ----
             queue: list[tuple[str, list[dict[str, Any]]]] = [(net, [])]
             visited = {net}
             hit_soc = None
             hit_up_bridge = None
             hit_passives: list[dict[str, Any]] = []
+            blocked_by_sibling = False
 
             while queue:
                 cur_net, passives = queue.pop(0)
@@ -1718,7 +2114,11 @@ class SchematicAnalyzer:
                     if r == bref or r in expanded_bridges or r in conn_refs:
                         continue
                     if roles.get(r) in {"bridge_ic", "transformer"}:
-                        self._register_middle_chip(middle_chips, r, comps, roles, pagemap, visited_pages)
+                        if data_soc_pins:
+                            # This chip has sibling data pins directly reaching the SoC; a bridge hit on another
+                            # pin is a bypass/downstream peripheral (e.g. Hub other ports) -> ignore.
+                            blocked_by_sibling = True
+                            break
                         up_p_name = comps[r]["pins"].get(rpins[0], {}).get("name", rpins[0])
                         p_a = signal_polarity(pname) or signal_polarity(net)
                         p_b = signal_polarity(up_p_name) or signal_polarity(cur_net)
@@ -1731,14 +2131,15 @@ class SchematicAnalyzer:
                                 target_ref=r,
                                 target_net=cur_net,
                             )
+                        if entry_pins_by_chip is not None:
+                            entry_pins_by_chip.setdefault(r, set()).add(rpins[0])
                         hit_up_bridge = {"refdes": r, "pin": rpins[0], "pinName": up_p_name, "net": cur_net}
                         hit_passives = passives
                         if r not in newly_found_bridges:
                             newly_found_bridges.append(r)
                         break
-                if hit_up_bridge:
+                if hit_up_bridge or blocked_by_sibling:
                     break
-
                 if len(passives) >= 2:
                     continue
 
@@ -1746,7 +2147,7 @@ class SchematicAnalyzer:
                     if r == bref:
                         continue
                     r_role = roles.get(r)
-                    c_pins = comps[r].get("pins", {})
+                    c_pins = comps.get(r, {}).get("pins", {})
                     if r_role in {"res", "cap", "bead", "ind", "short"} and len(c_pins) == 2:
                         if r_role in {"res", "cap"} and self._is_pullup_resistor_to_rail(r, cur_net, comps, nets):
                             continue
@@ -1762,6 +2163,9 @@ class SchematicAnalyzer:
                             if onet and onet not in visited and not is_ground_net(onet) and onet != "NC":
                                 visited.add(onet)
                                 queue.append((onet, passives + [{"refdes": r, "kind": "cm_choke", "value": comps[r].get("value", "")}]))
+
+            if blocked_by_sibling:
+                continue
 
             shifter = None
             if not hit_soc and not hit_up_bridge:
@@ -1829,6 +2233,249 @@ class SchematicAnalyzer:
             })
 
         return up_lanes, newly_found_bridges
+
+    def _enrich_middle_chips(
+        self,
+        middle_chips: dict[str, dict[str, Any]],
+        lanes: list[dict[str, Any]],
+        upstream_lanes: list[dict[str, Any]],
+        board: dict[str, Any],
+        conn_refs: list[str],
+        visited_pages: set[str],
+        gpio_summary: list[dict[str, Any]],
+        seen_gpios: set[str],
+        add_erc: Any,
+    ) -> None:
+        """Prune unrelated bridge chips, attach interface-relevant channels, supplies and BSP control pins."""
+        comps = board["components"]
+
+        def parse_pin(txt: Any) -> tuple[str, str]:
+            m = re.match(r"Pin\s+(\S+)\s*\((.+)\)", str(txt or ""))
+            return (m.group(1), m.group(2)) if m else ("", str(txt or ""))
+
+        # 1) Reachability from directly-connected bridge chips
+        direct: list[str] = []
+        for ln in lanes:
+            br = ln.get("bridgeRef")
+            if br and br in middle_chips and br not in direct:
+                direct.append(br)
+        adj: dict[str, set[str]] = defaultdict(set)
+        for ln in upstream_lanes:
+            a = ln.get("targetBridgeRef")
+            b = (ln.get("upstreamBridge") or {}).get("refdes")
+            if a and b:
+                adj[a].add(b)
+        hop: dict[str, int] = {}
+        dq: deque[str] = deque()
+        for r in direct:
+            hop[r] = 0
+            dq.append(r)
+        while dq:
+            a = dq.popleft()
+            for b in adj.get(a, ()):
+                if b in middle_chips and b not in hop:
+                    hop[b] = hop[a] + 1
+                    dq.append(b)
+        if direct:
+            for r in list(middle_chips.keys()):
+                if r not in hop:
+                    middle_chips.pop(r, None)
+
+        # 2) Per-chip related channels, supplies, control pins and BSP notes
+        for ref, mc in middle_chips.items():
+            mc["hop"] = hop.get(ref, 0)
+            rel: list[dict[str, Any]] = []
+            seen_rel: set[tuple[str, str]] = set()
+            for ln in lanes:
+                if ln.get("bridgeRef") != ref:
+                    continue
+                pn, pname = parse_pin(ln.get("bridgeRightPin"))
+                key = (pn, "downstream")
+                if key in seen_rel or not pn:
+                    continue
+                seen_rel.add(key)
+                rel.append({
+                    "pin": pn, "pinName": pname, "net": ln.get("netRight"),
+                    "signal": ln.get("connSignal"), "direction": "downstream",
+                    "pinLabel": ln.get("connSignal") or pname, "color": ln.get("color") or "blue",
+                })
+            for ln in upstream_lanes:
+                if ln.get("targetBridgeRef") != ref or ln.get("ctrlRole"):
+                    continue
+                if ln.get("category") == "power" and ln.get("regulator"):
+                    continue
+                pn, pname = parse_pin(ln.get("bridgeLeftPin"))
+                key = (pn, "upstream")
+                if key in seen_rel or not pn:
+                    continue
+                seen_rel.add(key)
+                dest = ln.get("netRight")
+                if ln.get("socPin"):
+                    dest = ln["socPin"].get("pinName") or dest
+                elif ln.get("upstreamBridge"):
+                    ub = ln["upstreamBridge"]
+                    dest = f"{ub.get('refdes')}.{ub.get('pinName')}"
+                rel.append({
+                    "pin": pn, "pinName": pname, "net": ln.get("netRight"),
+                    "signal": dest, "direction": "upstream",
+                    "pinLabel": dest, "color": ln.get("color") or "purple",
+                })
+            mc["relatedPins"] = rel
+            mc["relatedCount"] = len(rel)
+            total_sig = 0
+            for pn, pi in comps.get(ref, {}).get("pins", {}).items():
+                net = pi.get("net", "NC")
+                if not net or net == "NC" or is_ground_net(net):
+                    continue
+                if self._pin_is_power(pi, net, board):
+                    continue
+                total_sig += 1
+            mc["totalSignalPins"] = total_sig
+            mc["multiFunction"] = bool(total_sig > len(rel) + 2)
+
+            supplies, controls, notes = self._analyze_chip_power_control(
+                ref, board, visited_pages, middle_chips, gpio_summary, seen_gpios, add_erc
+            )
+            mc["supplies"] = supplies
+            mc["controlPins"] = controls
+            mc["bspNotes"] = notes
+            mc["bspCritical"] = bool(
+                any(c.get("state") == "gpio" and c.get("role") in ("enable", "reset", "mode") for c in controls)
+                or any(s.get("railType") == "controlled" and s.get("enGpio") for s in supplies)
+            )
+
+        order = sorted(middle_chips.keys(), key=lambda r: (hop.get(r, 0), r))
+        ordered = {r: middle_chips[r] for r in order}
+        middle_chips.clear()
+        middle_chips.update(ordered)
+
+    def _analyze_chip_power_control(
+        self,
+        ref: str,
+        board: dict[str, Any],
+        visited_pages: set[str],
+        middle_chips: dict[str, dict[str, Any]],
+        gpio_summary: list[dict[str, Any]],
+        seen_gpios: set[str],
+        add_erc: Any,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+        """Collect supplies and GPIO-controlled enable/reset/mode/irq pins for one bridge chip."""
+        comps = board["components"]
+        nets = board["nets"]
+        roles = board["roles"]
+        comp = comps.get(ref, {})
+        pins = comp.get("pins", {})
+        supplies: list[dict[str, Any]] = []
+        controls: list[dict[str, Any]] = []
+        notes: list[str] = []
+
+        for pn, pi in sorted(pins.items(), key=lambda x: pin_sort_key(x[0])):
+            pname = str(pi.get("name") or pn)
+            net = pi.get("net", "NC")
+            if not net or net == "NC" or is_ground_net(net):
+                continue
+
+            if self._pin_is_power(pi, net, board):
+                s = {
+                    "pin": pn, "pinName": pname, "net": net,
+                    "voltage": self._parse_voltage(net),
+                    "railType": "global", "regulator": None, "enGpio": None, "note": "",
+                }
+                deg = sum(len(v) for v in nets.get(net, {}).values())
+                if not is_global_power_rail(net, deg):
+                    reg_hit = None
+                    for rref, rpins in nets.get(net, {}).items():
+                        if roles.get(rref) != "regulator":
+                            continue
+                        r_names = [str(comps[rref]["pins"].get(x, {}).get("name", "")).upper() for x in rpins]
+                        if r_names and all("IN" in n for n in r_names if n):
+                            continue
+                        reg_hit = rref
+                        break
+                    if reg_hit:
+                        rinfo = self._extract_regulator_details(reg_hit, net, board, visited_pages, add_erc, "")
+                        s["railType"] = "controlled"
+                        s["regulator"] = {
+                            "refdes": rinfo.get("refdes"), "partName": rinfo.get("partName"),
+                            "kind": rinfo.get("kind"), "vinNet": rinfo.get("vinNet"), "enNet": rinfo.get("enNet"),
+                        }
+                        if rinfo.get("enNet"):
+                            tr = self._trace_control_to_soc(rinfo["enNet"], {reg_hit}, board, visited_pages)
+                            if tr:
+                                s["enGpio"] = {
+                                    "gpio": tr["gpioTag"], "ball": tr["socPin"]["ball"],
+                                    "net": tr["socPin"]["net"], "shifter": tr.get("shifter"),
+                                }
+                    else:
+                        s["railType"] = "rail"
+                supplies.append(s)
+                continue
+
+            role = self._ctrl_role(pname, net)
+            if not role:
+                continue
+            c = {
+                "pin": pn, "pinName": pname, "net": net, "role": role,
+                "gpio": None, "ball": None, "state": "unresolved",
+                "via": [], "shifter": None, "note": "",
+            }
+            tr = self._trace_control_to_soc(net, {ref}, board, visited_pages)
+            if tr:
+                c["state"] = "gpio"
+                c["gpio"] = tr["gpioTag"]
+                c["ball"] = tr["socPin"]["ball"]
+                c["via"] = tr.get("passives", [])
+                c["shifter"] = tr.get("shifter")
+                # record into gpio_summary for the side panel
+                tag = tr["gpioTag"]
+                if tag and tag not in seen_gpios and ("GPIO" in tag or "PWM" in tag or "RST" in tag or tag.startswith("GBE") or tag.startswith("UART") or tag.startswith("SCL") or tag.startswith("SDA")):
+                    seen_gpios.add(tag)
+                    gpio_summary.append({
+                        "gpio": tag,
+                        "ball": tr["socPin"]["ball"],
+                        "net": tr["socPin"]["net"],
+                        "targetNet": net,
+                        "role": f"{ref} {pname} ({role})",
+                        "detail": f"{tr['socPin']['hostRef']}.{tr['socPin']['ball']} → {ref}.{pn} ({pname})",
+                        "laneId": "",
+                        "color": "amber" if role in ("enable", "reset") else "purple",
+                    })
+            else:
+                fl = self._fixed_level_note(net, board, (ref,))
+                if fl:
+                    c["state"], c["note"] = fl
+            controls.append(c)
+
+        # ---- BSP hints ----
+        for s in supplies:
+            if s["railType"] == "controlled" and s.get("regulator"):
+                rg = s["regulator"]
+                note = f"供电 {s['net']} 受 {rg.get('refdes')}（{rg.get('kind')}）控制"
+                if s.get("enGpio"):
+                    note += f"，使能 EN 由 {s['enGpio']['gpio']} ({s['enGpio']['ball']}) 控制"
+                notes.append(note)
+            else:
+                volts = f" ({s['voltage']})" if s.get("voltage") else ""
+                notes.append(f"供电 {s['net']}{volts}（{'常供/PMIC 主干' if s['railType'] == 'global' else '板级电源分配'}）")
+        for c in controls:
+            if c["state"] == "gpio" and c["role"] in ("enable", "reset"):
+                via = f" 经 {c['shifter'].get('label', '')}" if c.get("shifter") else ""
+                notes.append(f"{c['pinName']}（{c['role']}）由 {c['gpio']} ({c['ball']}) 控制{via}，BSP 需配置该 GPIO")
+            elif c["state"] == "gpio" and c["role"] == "mode":
+                via = f" 经 {c['shifter'].get('label', '')}" if c.get("shifter") else ""
+                notes.append(f"{c['pinName']}（模式/通道选择）由 {c['gpio']} ({c['ball']}) 控制{via}，BSP 需按接口功能配置该 GPIO")
+            elif c["state"] == "gpio" and c["role"] == "irq":
+                notes.append(f"{c['pinName']}（中断）→ {c['gpio']} ({c['ball']})，BSP 需配置中断")
+            elif c["state"] == "gpio" and c["role"] == "config":
+                notes.append(f"{c['pinName']}（配置总线）→ {c['gpio']} ({c['ball']})")
+            elif c["state"] in ("fixed_high", "fixed_low"):
+                notes.append(f"{c['pinName']}（{c['role']}）固定电平: {c['note']}")
+        # dedupe preserving order
+        dedup: list[str] = []
+        for n in notes:
+            if n not in dedup:
+                dedup.append(n)
+        return supplies, controls, dedup
 
     def _check_erc_and_domain_rules(
         self,
