@@ -17,7 +17,7 @@
       animation: nt-spin 0.9s linear infinite;
     }
     #boot .title { font-size: 14px; font-weight: 600; color: #1e293b; }
-    #boot .hint { font-size: 12px; color: #94a3b8; max-width: 460px; text-align: center; line-height: 18px; }
+    #boot .hint { font-size: 12px; color: #64748b; max-width: 520px; text-align: center; line-height: 18px; }
     #boot.error .spinner { display: none; }
     #boot.error .title { color: #b91c1c; }
     #boot button {
@@ -30,8 +30,8 @@
 <body>
   <div id="boot">
     <div class="spinner"></div>
-    <div class="title" id="boot-title">正在连接 NetTrace 后台服务…</div>
-    <div class="hint" id="boot-hint">首次启动或 WorkBuddy 重启后需要几秒钟拉起本地解析服务（127.0.0.1:18765）</div>
+    <div class="title" id="boot-title">正在唤醒 WorkBuddy 扩展后台服务…</div>
+    <div class="hint" id="boot-hint">通过扩展 service 拉起 127.0.0.1:18765 本地解析服务（随 WorkBuddy 启停，不驻留系统后台）</div>
     <button id="boot-retry" type="button">重新连接</button>
   </div>
   <iframe id="nettrace-frame" title="NetTrace 原理图透视" allow="clipboard-read; clipboard-write"></iframe>
@@ -39,51 +39,87 @@
   <script>
     (function () {
       var BASE = "http://127.0.0.1:18765/";
+      var EXT_ID = "nettrace";
       var frame = document.getElementById("nettrace-frame");
       var boot = document.getElementById("boot");
       var titleEl = document.getElementById("boot-title");
       var hintEl = document.getElementById("boot-hint");
       var retryBtn = document.getElementById("boot-retry");
-      var ready = false; // 后端已探活成功并已加载 NetTrace 页面
-      var tries = 0;
-      var MAX_TRIES = 150; // ~60s
+      var ready = false;
+      var probes = 0;
+      var MAX_PROBES = 120; // 60s HTTP 探活兜底
+      var wakeAttempts = 0;
+      var lastWakeError = "";
 
       function loadFrame() {
+        if (ready) return;
         ready = true;
         boot.style.display = "none";
         frame.style.display = "block";
         frame.src = BASE + "?t=" + Date.now();
       }
 
+      function withTimeout(promise, ms) {
+        return new Promise(function (resolve, reject) {
+          var t = setTimeout(function () { reject(new Error("invoke timeout " + ms + "ms")); }, ms);
+          promise.then(function (v) { clearTimeout(t); resolve(v); }, function (e) { clearTimeout(t); reject(e); });
+        });
+      }
+
+      // 官方通道：调用 wb.extensions.invoke 会触发宿主 activateOne -> 启动 server/index.cjs -> 拉起 Python WebUI
+      function tryInvokeService() {
+        if (ready) return;
+        wakeAttempts += 1;
+        var wb = globalThis.wb;
+        var invoke = wb && wb.extensions && wb.extensions.invoke;
+        if (typeof invoke !== "function") {
+          lastWakeError = "等待访客 SDK (globalThis.wb.extensions.invoke) 就绪…";
+          hintEl.textContent = lastWakeError;
+          if (wakeAttempts < 40) setTimeout(tryInvokeService, 500);
+          return;
+        }
+        titleEl.textContent = "正在通过扩展 service 拉起后台服务…";
+        hintEl.textContent = "调用 wb.extensions.invoke(nettrace.ensureBackend)，第 " + wakeAttempts + " 次…";
+        withTimeout(invoke(EXT_ID, "ensureBackend"), 30000)
+          .then(function (res) {
+            if (res && res.ok) {
+              hintEl.textContent = "扩展 service 已就绪，正在加载 NetTrace WebUI…";
+            } else {
+              lastWakeError = "service 返回但未监听端口: " + JSON.stringify(res);
+            }
+          })
+          .catch(function (err) {
+            lastWakeError = String((err && (err.message || err.code)) || err);
+          })
+          .finally(function () {
+            if (!ready && !boot.classList.contains("error") && wakeAttempts < 6) {
+              setTimeout(tryInvokeService, 2500);
+            }
+          });
+      }
+
       function showError() {
         boot.style.display = "flex";
         boot.classList.add("error");
         frame.style.display = "none";
-        titleEl.textContent = "NetTrace 后台服务未启动";
+        titleEl.textContent = "NetTrace 后台服务未就绪";
         hintEl.innerHTML =
-          "后台服务随 WorkBuddy 自动拉起，通常几秒内恢复。若持续失败，请运行 <b>python workbuddy/install.py</b> 后重试。";
+          "最后唤醒返回：" + (lastWakeError ? String(lastWakeError).replace(/</g, "&lt;") : "无（未完成 service 调用）") +
+          "<br>可点击「重新连接」重试；也可直接用浏览器打开 <b>http://127.0.0.1:18765/</b>";
         retryBtn.style.display = "inline-block";
       }
 
       function probe() {
-        if (ready) return;
-        tries += 1;
-        fetch(BASE + "healthz?t=" + Date.now(), { mode: "no-cors", cache: "no-store" })
-          .then(function () {
-            loadFrame(); // 探活成功：切到真实 WebUI
+        if (ready || boot.classList.contains("error")) return;
+        probes += 1;
+        fetch(BASE + "healthz?t=" + Date.now(), { cache: "no-store" })
+          .then(function (r) {
+            if (r && r.ok) return loadFrame();
+            throw new Error("bad status");
           })
           .catch(function () {
-            if (tries === 8) {
-              // 兜底：约 3 秒仍未成功时先尝试一次 iframe；后端起来后会再刷新
-              boot.style.display = "none";
-              frame.style.display = "block";
-              frame.src = BASE + "?t=" + Date.now();
-            }
-            if (tries > MAX_TRIES) {
-              showError();
-              return;
-            }
-            setTimeout(probe, 400);
+            if (probes > MAX_PROBES) { showError(); return; }
+            setTimeout(probe, 500);
           });
       }
 
@@ -92,13 +128,16 @@
         retryBtn.style.display = "none";
         boot.style.display = "flex";
         frame.style.display = "none";
-        titleEl.textContent = "正在连接 NetTrace 后台服务…";
-        hintEl.textContent = "首次启动或 WorkBuddy 重启后需要几秒钟拉起本地解析服务（127.0.0.1:18765）";
-        tries = 0;
+        titleEl.textContent = "正在唤醒 WorkBuddy 扩展后台服务…";
+        hintEl.textContent = "重新调用扩展 service 拉起 18765 服务";
+        probes = 0;
+        wakeAttempts = 0;
         probe();
+        tryInvokeService();
       });
 
       probe();
+      tryInvokeService();
     })();
   </script>
 </body>

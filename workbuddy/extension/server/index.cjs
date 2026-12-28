@@ -119,9 +119,37 @@ async function ensureServer() {
   }
 }
 
+function waitForPort(timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve) => {
+    const tick = async () => {
+      if (await portOpen()) return resolve(true);
+      if (Date.now() >= deadline) return resolve(false);
+      setTimeout(tick, 400);
+    };
+    tick();
+  });
+}
+
+async function ensureBackendReady() {
+  try {
+    await ensureServer();
+  } catch (err) {
+    log(`ensureBackendReady ensureServer error: ${err && err.message ? err.message : err}`);
+  }
+  const ok = await waitForPort(18000);
+  if (!ok) {
+    // 再补拉一次（例如端口残留 TIME_WAIT 或首次 pythonw 启动慢）
+    await ensureServer();
+    await waitForPort(8000);
+  }
+  const listening = await portOpen();
+  log(`methods.ensureBackend -> listening=${listening}`);
+  return { ok: listening, port: PORT, pid: process.pid };
+}
+
 async function activate(_wb) {
-  if (disposed) return { dispose() {} };
-  log("activate called (v0.0.4)");
+  log("activate called (v0.0.5, with methods)");
   try {
     await ensureServer();
   } catch (_e) {
@@ -131,6 +159,10 @@ async function activate(_wb) {
     ensureServer().catch((err) => log(`ensure failed: ${err && err.message ? err.message : err}`));
   }, 3000);
   return {
+    methods: {
+      ensureBackend: ensureBackendReady,
+      getStatus: async () => ({ ok: await portOpen(), port: PORT, pid: process.pid }),
+    },
     dispose() {
       disposed = true;
       log("dispose called");

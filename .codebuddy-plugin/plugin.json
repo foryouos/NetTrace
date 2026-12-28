@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "nettrace",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "NetTrace 原理图链路透视插件：解析 OrCAD / Altium / KiCad 原理图，跨页追踪对外接口至 SoC 的完整信号链路、GPIO 与 ERC 异常。",
   "author": {
     "name": "YuQianYi"

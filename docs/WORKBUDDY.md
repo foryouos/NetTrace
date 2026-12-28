@@ -42,7 +42,7 @@ nettrace/（仓库根 = WorkBuddy 插件包 = ~/.workbuddy/plugins/marketplaces/
 │       ├── distribution.request.json
 │       ├── server/index.cjs       # 随 WorkBuddy 启停的守护：拉起/守护 18765 WebUI
 │       └── ui/index.html
-├── plugin.json / mcp_config.json / assets/logo.svg   # 旧 Antigravity/Gemini 插件清单（保留兼容）
+├── antigravity/  assets/logo.svg                     # 旧 Antigravity/Gemini 插件清单（移至子目录避免与根规范冲突）
 └── docs/WORKBUDDY.md
 ```
 
@@ -164,7 +164,29 @@ because strictMcpConfig is enabled`。桌面端所有会话都走 strict 模式�
     完成后返回完整 `board + activeTrace`；`build_ui_state` 加 `_build_lock` 防并发重复加载。
   - 效果：解析中途切走再回来继续显示进度；重开接着上次结果；后端随 WorkBuddy 重启后首次 `app_get_state` 自动恢复原图（冷恢复约 18s，内存缓存后秒开）。
 
-### 13. 定位问题的日志位置
+### 13. 声明了 `service` 却不会自启：dev 扩展必须由页面 `wb.extensions.invoke` 唤醒
+
+- 现象：重启 WorkBuddy 后页面一直停在「正在连接 NetTrace 后台服务…」，扩展 `service.log` 没有任何新记录。
+- 客户端代码事实：
+  - `startupFinished()` 只自动激活 `isStartupActivation`（`activation === "onStartup"` 或 `resident === true`）的 service；
+    而 `distribution.request.json` 的 `assertOnlyKeys` **不允许写 `resident`/`activation`**，`createPlatformDistributionFromRequest`
+    把 platform(dev) 的 `resident` 写死为 `false` → **dev 扩展的 service 永远不会随 WorkBuddy 启动自动拉起**。
+  - 官方触发入口是前端调用 `wb.extensions.invoke("<extId>", "<method>", params)`（`agent-mail` 即此模式）：内部走
+    `wb:extensions:$resolveLocalRpc`，宿主 `resolveLocalRpc` 在 `method !== undefined` 时执行 `activateOne(extId)` 拉起 service。
+- 配套要求：`activate(wb)` 返回值**必须含 `methods: { ... }`**（例如 `methods: { ensureBackend, getStatus }`），
+  只返回 `{ dispose() {} }` 不满足 Local RPC 握手。侧栏 `ui/index.html` 启动时轮询调用 `wb.extensions.invoke("nettrace", "ensureBackend")`
+  并同时轮询 `/healthz`，就绪后加载 iframe。
+
+### 14. `[PluginConnector] nettrace@...: invalid installed plugin`
+
+- 根因：仓库根保留了旧 Antigravity 的 `plugin.json` 和 `mcp_config.json`。客户端 `readWorkbuddyPluginManifest` **先读根 `./plugin.json`**，
+  发现存在就交给 `parseAgentPluginManifest` 校验 `$schema === "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"`；
+  Antigravity 的 `$schema` 不匹配直接抛异常，导致整个包被判为 invalid（连 `.codebuddy-plugin/plugin.json` 都不会读）。
+- 修复：把 Antigravity 旧清单移到 `antigravity/plugin.json` 与 `antigravity/mcp_config.json`，`install.py` 同步缓存时忽略 `antigravity`。
+- 另注意 `mcp.json` 规范：`$schema` 必须为 `https://agent-plugins.org/schemas/1.0.0/mcp.schema.json`；stdio `command`
+  不允许含空格或 `/\`（所以写 `"python"` 而不是路径，`"pythonw"` 同理）。
+
+### 15. 定位问题的日志位置
 
 - `~/.workbuddy/logs/<date>/*.log`：`[PluginLoaderManager]`、`[MCPExtensionLoader]` 观察插件加载；
 - `~/.workbuddy/logs/daemon.log`：`scope: daemon-server:WBBridge` 的 `[ext-scan]` 行，列出扫描根

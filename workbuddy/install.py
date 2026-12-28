@@ -200,7 +200,7 @@ def main() -> int:
         shutil.rmtree(cache_dir, ignore_errors=True)
     shutil.copytree(
         plugin_src, cache_dir,
-        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "workbuddy", "docs", ".gitignore"),
+        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "workbuddy", "docs", "antigravity", ".gitignore"),
     )
 
     now = now_iso()
