@@ -10,7 +10,7 @@ description: 打开并使用 NetTrace 原理图链路透视插件分析 Cadence 
 ## 核心工作流
 
 1. **打开可视化 WebUI 插件面板**：
-   - 调用 `app` 连接器（NetTrace 服务名 `app`，工具名 `open_nettrace`，WorkBuddy 中通常显示为 `mcp__app__open_nettrace`）并传入可选 `dsn_path` 和 `interface_id`，呈现交互式原理图链路图。
+   - 优先调用全局 MCP 连接器 `nettrace-app` 的 `open_nettrace` 工具（工具名通常为 `mcp__nettrace-app__open_nettrace`；若使用插件自带连接器则为 `mcp__app__open_nettrace`）并传入可选 `dsn_path` 和 `interface_id`，呈现交互式原理图链路图。面板与左侧栏扩展共享同一个后台引擎：用户在面板拖入文件后解析在后台持续进行，切换到其它对话再切回会自动恢复当前进度或结果。
    - 用户也可以直接将 `.DSN` 文件拖入插件左侧虚线框内自动解析。
 
 2. **自动化跨页链路追踪与 AI 辅助审图**：

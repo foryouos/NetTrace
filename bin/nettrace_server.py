@@ -17,6 +17,7 @@ import base64
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -45,14 +46,28 @@ class NetTraceEngine:
         self.cache_dir = self.data_dir / "cache"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.recent_file = self.data_dir / "recent.json"
+        self.session_file = self.data_dir / "session.json"
 
         self.mcp = UniversalNetlistMCPClient(self.cache_dir)
         self.analyzer = SchematicAnalyzer(self.mcp, self.cache_dir)
 
         self.current_dsn: str | None = None
         self.current_interface_id: str | None = None
+        # 从磁盘恢复上次会话（即使服务随 WorkBuddy 重启，重新打开也能回到原图）
+        try:
+            if self.session_file.is_file():
+                saved = json.loads(self.session_file.read_text(encoding="utf-8"))
+                dsn = saved.get("current_dsn")
+                if dsn and Path(str(dsn)).is_file():
+                    self.current_dsn = str(dsn)
+                    iid = saved.get("current_interface_id")
+                    self.current_interface_id = str(iid) if iid else None
+        except Exception:
+            pass
+
         self._upload_buffers: dict[str, bytearray] = {}
         self._lock = threading.Lock()
+        self._build_lock = threading.RLock()
         # 后台解析任务（离开页面不中断；页面重新打开后可恢复进度）
         self._job_lock = threading.RLock()
         self._job: dict[str, Any] | None = None
@@ -289,7 +304,25 @@ class NetTraceEngine:
                 pass
         self.recent_file.write_text(json.dumps(items[:12], ensure_ascii=False, indent=2), encoding="utf-8")
 
+    def _save_session(self) -> None:
+        try:
+            tmp = self.session_file.with_suffix(".json.tmp")
+            tmp.write_text(
+                json.dumps(
+                    {"current_dsn": self.current_dsn, "current_interface_id": self.current_interface_id},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            tmp.replace(self.session_file)
+        except Exception:
+            pass
+
     def build_ui_state(self, dsn_path: str | None = None, interface_id: str | None = None) -> dict[str, Any]:
+        with self._build_lock:
+            return self._build_ui_state_inner(dsn_path=dsn_path, interface_id=interface_id)
+
+    def _build_ui_state_inner(self, dsn_path: str | None = None, interface_id: str | None = None) -> dict[str, Any]:
         mcp_status = self.ensure_connected()
         recent = self.discover_local_dsn_files()
 
@@ -332,7 +365,14 @@ class NetTraceEngine:
                 }
             except Exception as exc:
                 error_msg = str(exc)
+                try:
+                    import traceback
+                    with open(self.data_dir / "job_error.log", "a", encoding="utf-8") as ef:
+                        ef.write(f"\n=== {time.strftime('%H:%M:%S')} build_ui_state error (dsn={target_dsn}) ===\n" + traceback.format_exc())
+                except Exception:
+                    pass
 
+        self._save_session()
         return {
             "mcpStatus": mcp_status,
             "recentFiles": recent,
@@ -382,7 +422,7 @@ def load_app_html() -> str:
 
 def build_tool_definitions() -> list[dict[str, Any]]:
     pane_meta = {
-        "ui": {"resourceUri": APP_URI, "visibility": ["model", "app"]},
+        "ui": {"resourceUri": APP_URI, "visibility": ["model", "app"], "csp": UI_CSP_META["csp"]},
         "ui/resourceUri": APP_URI,
         "com.google.antigravity/ui": {
             "entrypoints": [
@@ -647,7 +687,7 @@ def run_mcp_stdio_loop(engine: NetTraceEngine) -> None:
                             "name": "NetTrace · 原理图链路透视插件",
                             "description": "交互式原理图对外接口跨页信号链路透视 WebUI",
                             "mimeType": APP_MIME,
-                            "_meta": {"ui": {"prefersBorder": False}},
+                            "_meta": {"ui": UI_CSP_META},
                         }
                     ]
                 }
@@ -659,14 +699,18 @@ def run_mcp_stdio_loop(engine: NetTraceEngine) -> None:
                             "uri": uri,
                             "mimeType": APP_MIME,
                             "text": load_app_html(),
-                            "_meta": {"ui": {"prefersBorder": False}},
+                            "_meta": {"ui": UI_CSP_META},
                         }
                     ]
                 }
             elif method == "tools/call":
                 t_name = params.get("name", "")
                 t_args = params.get("arguments") or {}
-                result = dispatch_tool_call(engine, t_name, t_args)
+                result = None
+                if t_name == "open_nettrace" or t_name.startswith("app_") or t_name in ("analyze_dsn_interfaces", "trace_interface_chain"):
+                    result = proxy_to_http_backend(t_name, t_args, engine.data_dir)
+                if result is None:
+                    result = dispatch_tool_call(engine, t_name, t_args)
             else:
                 resp = {
                     "jsonrpc": "2.0",
@@ -689,10 +733,145 @@ def run_mcp_stdio_loop(engine: NetTraceEngine) -> None:
         sys.stdout.flush()
 
 
+HTTP_BACKEND_PORT = 18765
+
+
+def http_backend_healthy(timeout: float = 1.0) -> bool:
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{HTTP_BACKEND_PORT}/healthz", timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def find_pythonw() -> str:
+    """优先使用同目录下的 pythonw.exe（Windows 下绝不弹控制台窗口）。"""
+    exe = Path(sys.executable)
+    sibling = exe.with_name("pythonw.exe")
+    if sibling.is_file():
+        return str(sibling)
+    return sys.executable
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return True
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        h = kernel32.OpenProcess(0x00100000, False, int(pid))  # SYNCHRONIZE
+        if not h:
+            return False
+        try:
+            # WAIT_OBJECT_0 (0) = 已退出；0x102 = WAIT_TIMEOUT = 仍在运行
+            return kernel32.WaitForSingleObject(h, 0) != 0
+        finally:
+            kernel32.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _parent_watch_thread(parent_pid: int, engine: "NetTraceEngine") -> None:
+    """父进程（WorkBuddy 扩展 service 或 MCP 进程）退出后，本服务在 2 秒内自行退出并关闭子进程。"""
+    while True:
+        time.sleep(2.0)
+        if not _is_pid_alive(parent_pid):
+            try:
+                engine.mcp.close()
+            except Exception:
+                pass
+            os._exit(0)
+
+
+def spawn_http_backend_process(data_dir: Path, parent_pid: int) -> int | None:
+    """以 pythonw.exe + DETACHED/BREAKAWAY_FROM_JOB 拉起无窗口服务，避开 Job Object 导致的子进程 exit=5。
+    同时传入 --parent-pid，使其生命周期严格跟随调用它的 WorkBuddy 宿主进程。"""
+    script = Path(__file__).resolve()
+    log_path = data_dir / "server_http.log"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        find_pythonw(), str(script),
+        "--http-port", str(HTTP_BACKEND_PORT),
+        "--data-dir", str(data_dir),
+    ]
+    if parent_pid > 0:
+        cmd += ["--parent-pid", str(parent_pid)]
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = 0x00000008 | 0x00000200 | 0x01000000  # DETACHED_PROCESS | NEW_PROCESS_GROUP | BREAKAWAY_FROM_JOB
+    log_f = open(log_path, "ab")
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(data_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=log_f,
+            creationflags=creationflags,
+            start_new_session=(os.name != "nt"),
+            close_fds=True,
+        )
+        return proc.pid
+    finally:
+        log_f.close()
+
+
+def ensure_http_backend(data_dir: Path, wait_seconds: float = 12.0) -> bool:
+    """由 WorkBuddy 托管的 MCP stdio 进程按需拉起共享 HTTP 后端（无窗口、随本进程退出而退出）。"""
+    if http_backend_healthy(timeout=0.8):
+        return True
+    try:
+        spawn_http_backend_process(data_dir, os.getpid())
+    except Exception:
+        pass
+    deadline = time.time() + wait_seconds
+    while time.time() < deadline:
+        if http_backend_healthy(timeout=1.0):
+            return True
+        time.sleep(0.4)
+    return False
+
+
+def proxy_to_http_backend(name: str, args: dict[str, Any], data_dir: Path) -> dict[str, Any] | None:
+    import urllib.request
+
+    if not ensure_http_backend(data_dir):
+        return None
+    body = json.dumps({"name": name, "arguments": args or {}}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{HTTP_BACKEND_PORT}/api/tool",
+        data=body,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=180) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+UI_CSP_META = {
+    "prefersBorder": False,
+    "csp": {
+        "connectDomains": ["http://127.0.0.1:*", "http://localhost:*"],
+        "resourceDomains": ["http://127.0.0.1:*", "http://localhost:*"],
+        "frameDomains": ["http://127.0.0.1:*", "http://localhost:*"],
+    },
+}
+
+
 def inject_standalone_flag(html: str) -> str:
-    """独立 HTTP 模式页内注入标记：即使页面被嵌套在 iframe 中，前端也走 HTTP /api/tool 而不是误判为 MCP App 宿主。"""
-    flag = "<script>window.__NETTRACE_STANDALONE__=true;</script>"
-    if "__NETTRACE_STANDALONE__" in html:
+    """独立 HTTP 模式页内注入标记：即使页面被嵌套在 iframe 中，前端也走 HTTP 而不是误判为 MCP App 宿主。
+    注意：必须用脚本 id 判断，不能搜 '__NETTRACE_STANDALONE__'（app.html 代码里本身就有该字符串）。"""
+    marker = 'id="nt-standalone-flag"'
+    flag = f'<script {marker}>window.__NETTRACE_STANDALONE__=true;</script>'
+    if marker in html:
         return html
     if "<head>" in html:
         return html.replace("<head>", "<head>\n  " + flag, 1)
@@ -707,20 +886,33 @@ def run_http_preview_server(engine: NetTraceEngine, port: int, preload_dsn: str 
         def log_message(self, fmt: str, *args: Any) -> None:
             pass
 
+        def _cors_headers(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self._cors_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_GET(self) -> None:
             if self.path == "/" or self.path.startswith("/?"):
                 html = inject_standalone_flag(load_app_html()).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
+                self._cors_headers()
                 self.send_header("Content-Length", str(len(html)))
                 self.end_headers()
                 self.wfile.write(html)
                 return
-            if self.path == "/healthz":
+            if self.path.startswith("/healthz"):
                 body = b'{"ok":true}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
+                self._cors_headers()
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -729,21 +921,30 @@ def run_http_preview_server(engine: NetTraceEngine, port: int, preload_dsn: str 
 
         def do_POST(self) -> None:
             if self.path == "/api/tool":
-                length = int(self.headers.get("Content-Length", "0"))
-                payload = json.loads(self.rfile.read(length).decode("utf-8"))
-                t_name = payload.get("name", "")
-                t_args = payload.get("arguments") or {}
-                res = dispatch_tool_call(engine, t_name, t_args)
-                body = json.dumps(res, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                    t_name = payload.get("name", "")
+                    t_args = payload.get("arguments") or {}
+                    res = dispatch_tool_call(engine, t_name, t_args)
+                    body = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                except Exception as exc:  # noqa: BLE001
+                    body = json.dumps({"error": str(exc), "structuredContent": None}, ensure_ascii=False).encode("utf-8")
+                    self.send_response(500)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
+                self._cors_headers()
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
                 return
             self.send_error(404)
 
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    srv = Server(("127.0.0.1", port), Handler)
     sys.stderr.write(f"[NetTrace] Standalone WebUI running at http://127.0.0.1:{port}/\n")
     sys.stderr.flush()
     try:
@@ -757,10 +958,19 @@ def main() -> None:
     parser.add_argument("--data-dir", default=str(Path.home() / ".gemini" / "antigravity" / "plugin_data" / "nettrace"))
     parser.add_argument("--http-port", type=int, default=0, help="Run standalone HTTP WebUI server on given port")
     parser.add_argument("--preload", default=None, help="Optional .DSN path to preload")
+    parser.add_argument("--parent-pid", type=int, default=0, help="Exit automatically when this parent PID dies")
+    parser.add_argument("--spawn-http", action="store_true", help="Spawn detached HTTP backend (pythonw, no console) and exit")
     args = parser.parse_args()
+
+    if args.spawn_http:
+        pid = spawn_http_backend_process(Path(args.data_dir), args.parent_pid)
+        sys.stdout.write(json.dumps({"pid": pid}) + "\n")
+        return
 
     engine = NetTraceEngine(Path(args.data_dir))
     if args.http_port > 0:
+        if args.parent_pid > 0:
+            threading.Thread(target=_parent_watch_thread, args=(args.parent_pid, engine), daemon=True).start()
         run_http_preview_server(engine, args.http_port, args.preload)
     else:
         try:

@@ -6,11 +6,100 @@
   <title>NetTrace 原理图透视</title>
   <style>
     html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #ffffff; }
-    #nettrace-frame { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; display: block; background: #ffffff; }
+    #nettrace-frame { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; display: none; background: #ffffff; }
+    #boot {
+      position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 10px; background: #ffffff; color: #475569;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    #boot .spinner {
+      width: 26px; height: 26px; border-radius: 50%; border: 3px solid #dbeafe; border-top-color: #2563eb;
+      animation: nt-spin 0.9s linear infinite;
+    }
+    #boot .title { font-size: 14px; font-weight: 600; color: #1e293b; }
+    #boot .hint { font-size: 12px; color: #94a3b8; max-width: 460px; text-align: center; line-height: 18px; }
+    #boot.error .spinner { display: none; }
+    #boot.error .title { color: #b91c1c; }
+    #boot button {
+      display: none; margin-top: 6px; padding: 6px 16px; border: 0; border-radius: 8px; cursor: pointer;
+      background: #2563eb; color: #ffffff; font-size: 13px; font-weight: 600;
+    }
+    @keyframes nt-spin { to { transform: rotate(360deg); } }
   </style>
 </head>
 <body>
-  <iframe id="nettrace-frame" src="http://127.0.0.1:18765/" title="NetTrace 原理图透视" allow="clipboard-read; clipboard-write"></iframe>
+  <div id="boot">
+    <div class="spinner"></div>
+    <div class="title" id="boot-title">正在连接 NetTrace 后台服务…</div>
+    <div class="hint" id="boot-hint">首次启动或 WorkBuddy 重启后需要几秒钟拉起本地解析服务（127.0.0.1:18765）</div>
+    <button id="boot-retry" type="button">重新连接</button>
+  </div>
+  <iframe id="nettrace-frame" title="NetTrace 原理图透视" allow="clipboard-read; clipboard-write"></iframe>
   <script src="./wb.js"></script>
+  <script>
+    (function () {
+      var BASE = "http://127.0.0.1:18765/";
+      var frame = document.getElementById("nettrace-frame");
+      var boot = document.getElementById("boot");
+      var titleEl = document.getElementById("boot-title");
+      var hintEl = document.getElementById("boot-hint");
+      var retryBtn = document.getElementById("boot-retry");
+      var ready = false; // 后端已探活成功并已加载 NetTrace 页面
+      var tries = 0;
+      var MAX_TRIES = 150; // ~60s
+
+      function loadFrame() {
+        ready = true;
+        boot.style.display = "none";
+        frame.style.display = "block";
+        frame.src = BASE + "?t=" + Date.now();
+      }
+
+      function showError() {
+        boot.style.display = "flex";
+        boot.classList.add("error");
+        frame.style.display = "none";
+        titleEl.textContent = "NetTrace 后台服务未启动";
+        hintEl.innerHTML =
+          "后台服务随 WorkBuddy 自动拉起，通常几秒内恢复。若持续失败，请运行 <b>python workbuddy/install.py</b> 后重试。";
+        retryBtn.style.display = "inline-block";
+      }
+
+      function probe() {
+        if (ready) return;
+        tries += 1;
+        fetch(BASE + "healthz?t=" + Date.now(), { mode: "no-cors", cache: "no-store" })
+          .then(function () {
+            loadFrame(); // 探活成功：切到真实 WebUI
+          })
+          .catch(function () {
+            if (tries === 8) {
+              // 兜底：约 3 秒仍未成功时先尝试一次 iframe；后端起来后会再刷新
+              boot.style.display = "none";
+              frame.style.display = "block";
+              frame.src = BASE + "?t=" + Date.now();
+            }
+            if (tries > MAX_TRIES) {
+              showError();
+              return;
+            }
+            setTimeout(probe, 400);
+          });
+      }
+
+      retryBtn.addEventListener("click", function () {
+        boot.classList.remove("error");
+        retryBtn.style.display = "none";
+        boot.style.display = "flex";
+        frame.style.display = "none";
+        titleEl.textContent = "正在连接 NetTrace 后台服务…";
+        hintEl.textContent = "首次启动或 WorkBuddy 重启后需要几秒钟拉起本地解析服务（127.0.0.1:18765）";
+        tries = 0;
+        probe();
+      });
+
+      probe();
+    })();
+  </script>
 </body>
 </html>

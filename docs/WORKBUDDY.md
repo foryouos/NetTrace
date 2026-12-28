@@ -98,12 +98,14 @@ because strictMcpConfig is enabled`。桌面端所有会话都走 strict 模式�
 - 主窗口 CSP 的 `frame-src` 明确包含 `http://127.0.0.1:*`、`wb-extension:`，内嵌本机服务不会被拦。
 - 修改扩展后提升 `extension.json` 的 `version`（如 `0.0.2`）并重启客户端以刷新缓存。
 
-### 6. 后台 WebUI 需要独立常驻
+### 6. 后台 WebUI 生命周期：只随 WorkBuddy，不走系统登录自启
 
-- 扩展运行在渲染进程沙箱里，无法自己拉起 Python 服务。
-- 由 `install.py` 生成 `start_webui_hidden.vbs`（隐藏窗口跑 `nettrace_server.py --http-port 18765`），
-  并复制到 Windows 启动文件夹 `NetTraceWebUI.vbs` 实现开机自启；同时保留 `start_webui.cmd` 供手动启动。
-- 数据目录 `~/.workbuddy/plugins/data/nettrace-workbuddy-plugins-local`，与扩展 `ui.entry` 的端口约定一致。
+- **不使用** Windows 启动文件夹 VBS、计划任务或 `.cmd` 守护循环（后者反复弹 cmd 窗口，且让服务脱离 WorkBuddy 驻留系统）。
+- 后台服务只在 WorkBuddy 运行时存在，由两条路径按需拉起并共享同一个 `127.0.0.1:18765`：
+  1. 侧栏扩展 `service`（`server/index.cjs`，打开扩展页时被 WorkBuddy 拉起，每 3 秒巡检端口）；
+  2. 全局 MCP `nettrace-app` 的 stdio 进程（技能/聊天调用 `open_nettrace` / `app_*` 时 `ensure_http_backend()` 拉起）。
+- `install.py` 自动清理旧的 `Startup\NetTraceWebUI.vbs` 与 `data_dir` 下的 `.cmd/.vbs` 守护脚本。
+- 数据目录 `~/.workbuddy/plugins/data/nettrace-workbuddy-plugins-local`，与扩展 `ui.entry` 端口一致。
 
 ### 7. 嵌入 iframe 后误判为 MCP App 宿主，卡在解析 4%
 
@@ -128,19 +130,41 @@ because strictMcpConfig is enabled`。桌面端所有会话都走 strict 模式�
   并把 stdout/stderr 尾部拼进异常；`install.py` 启动服务时使用 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP |
   CREATE_BREAKAWAY_FROM_JOB`，避免服务进程被父作业对象限制再拉起 universal-netlist 子进程。
 
-### 10. 重启 WorkBuddy 后整个页面白屏：后台服务要随 WorkBuddy 启停
+### 10. 重启白屏与"随 WorkBuddy 退出"兼得：BREAKAWAY_FROM_JOB + 父进程看门
 
-- 现象：Windows 登录后第一次正常（自启 VBS 拉起了 18765），但**只重启 WorkBuddy** 后左侧栏点开是白屏。
-  原因：服务是手工/分离方式启动的，WorkBuddy 退出时会连带回收其进程树，而 VBS 只在登录时跑一次，
-  18765 无人监听，扩展页里的 `<iframe src="http://127.0.0.1:18765/">` 直接白屏。
-- 修复：给 UI 扩展声明 `service`（`extension.json` 增加 `"service": {"entry": "./server/index.cjs", "process": "fork"}`），
-  `server/index.cjs` 导出 `activate(wb)`：按 `<WorkBuddy>/binaries/python` 与插件缓存路径拉起
-  `nettrace_server.py --http-port 18765`，端口已占用则复用；子进程退出后 1.5 s 自动重启；`dispose()` 时结束子进程。
-  日志写在 `plugins/data/nettrace-workbuddy-plugins-local/service.log`。
-- 结果：后台服务的生命周期跟随 WorkBuddy；dev 扩展 `allowService` 为 true，无需签名。
-  VBS 开机自启保留作为兜底（不冲突：端口已被占用时服务入口直接复用）。
+- WorkBuddy 退出时会回收 Windows Job Object 内进程；若服务留在 Job Object 内，它再拉起 `universal-netlist` 子进程会异常退出
+  （`exit=5`，`ERROR_ACCESS_DENIED`）。若改用外部自启/守护常驻，又会脱离 WorkBuddy 或弹 cmd 黑框。
+- 当前方案：
+  - 拉起一律走 `pythonw.exe` + `CREATE_NO_WINDOW`（含 `--spawn-http` 辅助入口），**零控制台窗口**；
+  - 服务端以 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB` 启动（脱离 Job Object，`universal-netlist` 正常跑）；
+  - 传入 `--parent-pid`（扩展 service 的 `process.pid` 或 MCP stdio 的 `os.getpid()`），`_parent_watch_thread` 每 2 秒
+    用 `OpenProcess(SYNCHRONIZE)` 检查父进程：父进程退出 → 2 秒内关闭 `universal-netlist` 并 `os._exit(0)`。实测父进程退出后 exitCode=0、端口释放。
+- `mcp_client.py` 启动 `universal-netlist`（stdio MCP 与 `export_schematic` CLI）必须传 `CREATE_NO_WINDOW + STARTUPINFO(SW_HIDE)`，
+  否则从无窗口 `pythonw` 拉起控制台程序时 Windows 会新建黑框窗口。`call_tool` 内置最多 3 次"清理旧进程→重启 MCP→退避重试"。
 
-### 11. 定位问题的日志位置
+### 11. 上传卡死在 4% 的真正根因：`inject_standalone_flag` 子串匹配陷阱
+
+- 现象：侧栏面板选文件后停在「正在上传 xxx (4%)」（10MB 分 26 片，第 1 片即 4%）。
+- 根因：HTTP 服务注入标记写成 `if "__NETTRACE_STANDALONE__" in html: return html`，而 `app.html` 代码里本身就有
+  `window.__NETTRACE_STANDALONE__` → **误判已注入、永远不注入** → 嵌套 iframe 里 `window.parent !== window` 为真，误判为 MCP App 宿主，
+  分片走 `ht.callServerTool`（postMessage）无人回复而永久挂起。
+- 修复：
+  - 改判唯一脚本 id `id="nt-standalone-flag"`；
+  - 前端 `Ri()` **优先直连共享 HTTP 后端**（同源或 `http://127.0.0.1:18765/api/tool`），`ht.callServerTool` 仅兜底且加 20s 超时，`ht.connect()` 加 4s 超时；
+  - HTTP 服务开 CORS（`Access-Control-Allow-Origin: *`、`OPTIONS` 204）；
+  - `_meta.ui.csp.connectDomains` 与 `open_nettrace` 的 `ui.csp` 加 `http://127.0.0.1:*`、`http://localhost:*`（WorkBuddy 据此生成 MCP App 的 CSP `connect-src`）。
+
+### 12. 切到其它对话再回来丢状态 / 聊天与侧栏状态不一致
+
+- 根因：`current_dsn`、`_job` 原先只在内存，MCP stdio 与 HTTP 18765 又是两个独立引擎；聊天 MCP App 每次重开都是新页面实例。
+- 修复：
+  - stdio 模式 `tools/call` 对 `open_nettrace` / `app_*` / `analyze_dsn_interfaces` / `trace_interface_chain` **优先代理到 18765 HTTP 后端**
+    （未启动则 `ensure_http_backend` 拉起），失败再退回本地引擎；
+  - 引擎原子持久化 `{current_dsn, current_interface_id}` 到 `data_dir/session.json`，启动时恢复；`app_get_state` 在解析中返回任务进度快照、
+    完成后返回完整 `board + activeTrace`；`build_ui_state` 加 `_build_lock` 防并发重复加载。
+  - 效果：解析中途切走再回来继续显示进度；重开接着上次结果；后端随 WorkBuddy 重启后首次 `app_get_state` 自动恢复原图（冷恢复约 18s，内存缓存后秒开）。
+
+### 13. 定位问题的日志位置
 
 - `~/.workbuddy/logs/<date>/*.log`：`[PluginLoaderManager]`、`[MCPExtensionLoader]` 观察插件加载；
 - `~/.workbuddy/logs/daemon.log`：`scope: daemon-server:WBBridge` 的 `[ext-scan]` 行，列出扫描根

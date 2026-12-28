@@ -22,6 +22,15 @@ from typing import Any
 from universal_netlist_launcher import ensure_binary
 
 
+def _hidden_subprocess_kwargs() -> dict[str, Any]:
+    """Windows 下隐藏子进程控制台窗口（配合 pythonw 宿主不闪 cmd 黑框）。"""
+    if os.name != "nt":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 0  # SW_HIDE
+    return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000), "startupinfo": si}
+
 class UniversalNetlistMCPClient:
     """Thread-safe MCP stdio client speaking JSON-RPC 2.0 to universal-netlist."""
 
@@ -43,7 +52,29 @@ class UniversalNetlistMCPClient:
                 return self.status()
             return self._start_locked()
 
+    def _terminate_proc_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self.connected = False
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    proc.kill()
+        except Exception:
+            pass
+
     def _start_locked(self) -> dict[str, Any]:
+        self._terminate_proc_locked()
         t0 = time.perf_counter()
         self.binary_path = ensure_binary(auto_install=True)
         env = os.environ.copy()
@@ -59,6 +90,7 @@ class UniversalNetlistMCPClient:
             errors="replace",
             bufsize=1,
             env=env,
+            **_hidden_subprocess_kwargs(),
         )
 
         init_resp = self._rpc_locked(
@@ -148,14 +180,22 @@ class UniversalNetlistMCPClient:
         """Invoke any MCP tool on universal-netlist over stdio JSON-RPC."""
         t0 = time.perf_counter()
         with self._lock:
-            if not self._proc or self._proc.poll() is not None or not self.connected:
-                self._start_locked()
-            try:
-                res = self._rpc_locked("tools/call", {"name": name, "arguments": arguments})
-            except Exception:
-                # Auto-reconnect once
-                self._start_locked()
-                res = self._rpc_locked("tools/call", {"name": name, "arguments": arguments})
+            last_err: Exception | None = None
+            res = None
+            for attempt in range(1, 4):
+                if not self._proc or self._proc.poll() is not None or not self.connected:
+                    self._start_locked()
+                try:
+                    res = self._rpc_locked("tools/call", {"name": name, "arguments": arguments})
+                    last_err = None
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    self._terminate_proc_locked()
+                    if attempt < 3:
+                        time.sleep(1.2 * attempt)
+            if last_err is not None or res is None:
+                raise last_err if last_err else RuntimeError(f"MCP call {name} failed")
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
         is_err = bool(res.get("isError"))
@@ -198,7 +238,7 @@ class UniversalNetlistMCPClient:
             for attempt in range(1, 6):
                 if out_file.is_file():
                     break
-                proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+                proc = subprocess.run(cmd, capture_output=True, text=True, env=env, **_hidden_subprocess_kwargs())
                 if proc.returncode == 0:
                     break
                 last_code = proc.returncode

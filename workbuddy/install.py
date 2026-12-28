@@ -105,29 +105,23 @@ def install_extension(ext_dir: Path, plugin_src: Path, data_dir: Path) -> bool:
     return False
 
 
-def write_launchers(data_dir: Path, plugin_src: Path, python_exe: str) -> None:
-    server = plugin_src / "bin" / "nettrace_server.py"
-    cmd = data_dir / "start_webui.cmd"
-    cmd.write_text(
-        "@echo off\r\n"
-        "chcp 65001 >nul\r\n"
-        "title NetTrace WebUI\r\n"
-        f'start "" "http://{HOST}:{PORT}/"\r\n'
-        f'"{python_exe}" "{server}" --http-port {PORT} --data-dir "{data_dir}"\r\n',
-        encoding="utf-8",
-    )
-    vbs = data_dir / "start_webui_hidden.vbs"
-    vbs.write_text(
-        'Set sh = CreateObject("WScript.Shell")\r\n'
-        f'cmd = """{python_exe}"" ""{server}"" --http-port {PORT} --data-dir ""{data_dir}"""\r\n'
-        "sh.Run cmd, 0, False\r\n",
-        encoding="utf-8",
-    )
+def clean_external_autostart(data_dir: Path) -> None:
+    """清理旧的系统登录自启项与 cmd 守护脚本，保证后台只随 WorkBuddy 启停、无 cmd 弹窗。"""
     appdata = os.environ.get("APPDATA")
     if appdata:
-        startup = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-        if startup.is_dir():
-            shutil.copy2(vbs, startup / "NetTraceWebUI.vbs")
+        old_lnk = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "NetTraceWebUI.vbs"
+        try:
+            if old_lnk.exists():
+                old_lnk.unlink()
+        except OSError:
+            pass
+    for name in ("nettrace_webui_loop.cmd", "start_webui_hidden.vbs", "start_webui.cmd", "watchdog.py", "watchdog.pid"):
+        f = data_dir / name
+        try:
+            if f.exists():
+                f.unlink()
+        except OSError:
+            pass
 
 
 def port_open() -> bool:
@@ -136,33 +130,26 @@ def port_open() -> bool:
         return s.connect_ex((HOST, PORT)) == 0
 
 
+def find_pythonw(python_exe: str) -> str:
+    w = Path(python_exe).with_name("pythonw.exe")
+    return str(w) if w.is_file() else python_exe
+
+
 def ensure_server(plugin_src: Path, data_dir: Path, python_exe: str) -> bool:
-    if port_open():
-        return True
-    # 分离启动：脱离父进程作业对象（CREATE_BREAKAWAY_FROM_JOB），否则某些宿主/沙箱环境里
-    # 服务进程后续再拉起 universal-netlist 子进程会异常退出（曾遇到 exit=5）。
-    cmd = [python_exe, str(plugin_src / "bin" / "nettrace_server.py"), "--http-port", str(PORT), "--data-dir", str(data_dir)]
-    if os.name == "nt":
-        flag_sets = [0x00000008 | 0x00000200 | 0x01000000, 0x00000008 | 0x00000200]  # DETACHED|NEW_GROUP|BREAKAWAY, fallback
-        for flags in flag_sets:
-            try:
-                subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 creationflags=flags, close_fds=True)
-                break
-            except OSError:
-                continue
-    else:
-        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True, close_fds=True)
-    for _ in range(20):
+    """拉起一次隐藏服务做即时可用；正常生命周期由扩展 service / MCP 托管并绑定 WorkBuddy 父进程。"""
+    parent_pid = int(os.environ.get("NETTRACE_PARENT_PID", "0") or "0")
+    cmd = [
+        find_pythonw(python_exe), str(plugin_src / "bin" / "nettrace_server.py"),
+        "--spawn-http", "--data-dir", str(data_dir),
+    ]
+    if parent_pid > 0:
+        cmd += ["--parent-pid", str(parent_pid)]
+    subprocess.run(cmd, cwd=str(data_dir), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=15, check=False)
+    for _ in range(30):
         time.sleep(0.5)
         if port_open():
-            try:
-                with urllib.request.urlopen(f"http://{HOST}:{PORT}/", timeout=3) as r:
-                    if r.status == 200:
-                        return True
-            except Exception:
-                pass
+            return True
     return False
 
 
@@ -260,7 +247,7 @@ def main() -> int:
     mcp = load_json(mcp_path, {"mcpServers": {}})
     mcp.setdefault("mcpServers", {})["nettrace-app"] = {
         "type": "stdio",
-        "command": "python",
+        "command": find_pythonw(python_exe),
         "args": [str(cache_dir / "bin" / "nettrace_server.py"), "--data-dir", str(data_dir)],
         "env": {"UNIVERSAL_NETLIST_CACHE": "1", "PYTHONUTF8": "1"},
         "disabled": False,
@@ -273,8 +260,8 @@ def main() -> int:
     has_sdk = install_extension(ext_dir, plugin_src, data_dir)
     step(f"UI 扩展已写入: {ext_dir}" + ("" if has_sdk else "（⚠ 未找到 wb.js 访客 SDK，页面可能无法握手；可用 WORKBUDDY_WB_SDK 指定）"))
 
-    # ---- 6. 自启脚本 + 拉起后台服务（运行的是 cache 副本，避免占用/污染仓库） ----
-    write_launchers(data_dir, cache_dir, python_exe)
+    # ---- 6. 清理外部自启项 + 临时拉起一次服务（正式守护由扩展 service / MCP 托管） ----
+    clean_external_autostart(data_dir)
     ok = ensure_server(cache_dir, data_dir, python_exe)
     step(f"后台 WebUI: http://{HOST}:{PORT}/ " + ("已在线" if ok else "⚠ 启动失败，请检查端口 18765"))
 
@@ -282,7 +269,7 @@ def main() -> int:
         "\n完成 ✅  请彻底退出并重新打开 WorkBuddy，重启后：\n"
         "  · 左侧「发现 / 更多 → 自定义菜单」里把「NetTrace 原理图透视」拖到左侧栏常驻；\n"
         f"  · 或直接用浏览器打开 http://{HOST}:{PORT}/ ；\n"
-        f"  · 备份文件位于 {backup_dir}。"
+        f"  · 后台服务随 WorkBuddy 启停，无 cmd 窗口；备份文件位于 {backup_dir}。"
     )
     return 0 if ok else 1
 

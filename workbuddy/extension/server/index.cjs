@@ -1,10 +1,13 @@
 "use strict";
 /**
- * NetTrace 本地 UI 扩展的后台服务入口（WorkBuddy 扩展 service，随 WorkBuddy 启停）。
+ * NetTrace 本地 UI 扩展的后台 service（WorkBuddy 扩展 service，随 WorkBuddy 启停）。
  *
- * 职责：托管 NetTrace 独立 WebUI 的 Python 进程（127.0.0.1:18765），保证每次
- * WorkBuddy 启动后界面都有后端可用；进程异常退出时自动重启。
- * WorkBuddy 以 fork 方式加载本文件并调用导出的 activate()。
+ * 职责：在 WorkBuddy 内托管 127.0.0.1:18765 的 Python WebUI 服务。
+ * - 通过 pythonw.exe 运行 --spawn-http（无任何 cmd/控制台窗口），并由服务端以
+ *   BREAKAWAY_FROM_JOB 拉起，避免 Job Object 下 universal-netlist 子进程 exit=5；
+ * - 传入 --parent-pid = 本 service 进程 PID：当 WorkBuddy 退出或回收本 service 时，
+ *   Python 服务在 2 秒内自行退出并清理 universal-netlist，绝不驻留系统后台；
+ * - 每 3 秒巡检端口，未启动则拉起、异常退出则重启。
  */
 const { spawn } = require("child_process");
 const fs = require("fs");
@@ -19,17 +22,16 @@ const ROOT = path.resolve(__dirname, "..", "..", "..");
 const DATA_DIR = path.join(ROOT, "plugins", "data", "nettrace-workbuddy-plugins-local");
 const LOG_FILE = path.join(DATA_DIR, "service.log");
 
-let child = null;
 let disposed = false;
-let restartTimer = null;
-let activating = false;
+let launching = false;
+let timer = null;
 
 function log(msg) {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.appendFileSync(LOG_FILE, `[${new Date().toISOString()}] ${msg}\n`, "utf8");
   } catch (_e) {
-    /* 忽略日志失败 */
+    /* ignore */
   }
 }
 
@@ -47,9 +49,13 @@ function portOpen() {
   });
 }
 
-function findPython() {
+function findPythonw() {
+  const toWinless = (p) => {
+    const w = p.replace(/python\.exe$/i, "pythonw.exe");
+    return fs.existsSync(w) ? w : p;
+  };
   const envPy = process.env.NETTRACE_PYTHON;
-  if (envPy && fs.existsSync(envPy)) return envPy;
+  if (envPy && fs.existsSync(envPy)) return toWinless(envPy);
   const base = path.join(ROOT, "binaries", "python", "versions");
   try {
     const dirs = fs
@@ -57,11 +63,11 @@ function findPython() {
       .filter((name) => fs.existsSync(path.join(base, name, "python.exe")))
       .sort()
       .reverse();
-    if (dirs.length) return path.join(base, dirs[0], "python.exe");
+    if (dirs.length) return toWinless(path.join(base, dirs[0], "python.exe"));
   } catch (_e) {
     /* ignore */
   }
-  return "python";
+  return "pythonw";
 }
 
 function findServerScript() {
@@ -83,72 +89,57 @@ function findServerScript() {
 }
 
 async function ensureServer() {
-  if (disposed) return;
-  if (await portOpen()) return; // 已有实例（例如手工启动），直接复用
-  if (child && child.exitCode === null) return;
+  if (disposed || launching) return;
+  if (await portOpen()) return; // 已有实例（如同一个 WorkBuddy 下的另一个实例），直接复用
   const script = findServerScript();
   if (!script) {
-    log("nettrace_server.py not found, skip start");
+    log("nettrace_server.py not found");
     return;
   }
-  const python = findPython();
-  log(`starting: ${python} ${script}`);
+  launching = true;
+  const py = findPythonw();
+  log(`spawn via pythonw --spawn-http (parentPid=${process.pid}): ${script}`);
   try {
-    child = spawn(
-      python,
-      [script, "--http-port", String(PORT), "--data-dir", DATA_DIR],
-      { stdio: "ignore", windowsHide: true, detached: false, cwd: DATA_DIR }
+    const launcher = spawn(
+      py,
+      [script, "--spawn-http", "--data-dir", DATA_DIR, "--parent-pid", String(process.pid)],
+      { stdio: "ignore", windowsHide: true, cwd: DATA_DIR }
     );
+    launcher.once("exit", (code) => {
+      launching = false;
+      log(`spawn launcher exited code=${code}`);
+    });
+    launcher.once("error", (err) => {
+      launching = false;
+      log(`spawn launcher error: ${err && err.message ? err.message : err}`);
+    });
   } catch (err) {
+    launching = false;
     log(`spawn failed: ${err && err.message ? err.message : err}`);
-    scheduleRestart();
-    return;
   }
-  child.once("exit", (code, signal) => {
-    log(`server exited code=${code} signal=${signal}`);
-    child = null;
-    scheduleRestart();
-  });
-  child.once("error", (err) => {
-    log(`server error: ${err && err.message ? err.message : err}`);
-  });
-}
-
-function scheduleRestart() {
-  if (disposed || restartTimer) return;
-  restartTimer = setTimeout(() => {
-    restartTimer = null;
-    ensureServer().catch((err) => log(`restart failed: ${err && err.message ? err.message : err}`));
-  }, 1500);
 }
 
 async function activate(_wb) {
-  if (activating) return { dispose() {} };
-  activating = true;
-  log("activate called");
+  if (disposed) return { dispose() {} };
+  log("activate called (v0.0.4)");
   try {
     await ensureServer();
-    // 兜底：个别情况下启动较慢，再检查一次
-    if (!disposed && !(await portOpen())) scheduleRestart();
-  } catch (err) {
-    log(`activate error: ${err && err.message ? err.message : err}`);
+  } catch (_e) {
+    /* ignore */
   }
+  timer = setInterval(() => {
+    ensureServer().catch((err) => log(`ensure failed: ${err && err.message ? err.message : err}`));
+  }, 3000);
   return {
     dispose() {
       disposed = true;
       log("dispose called");
-      if (restartTimer) {
-        clearTimeout(restartTimer);
-        restartTimer = null;
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
       }
-      if (child && child.exitCode === null) {
-        try {
-          child.kill();
-        } catch (_e) {
-          /* ignore */
-        }
-      }
-      child = null;
+      // Python 服务带有 --parent-pid=本进程 PID 看门；当本 Node 进程终止时，
+      // 服务端会在 2 秒内自动退出并清理其子进程。
     },
   };
 }
