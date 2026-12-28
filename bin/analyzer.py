@@ -878,7 +878,7 @@ class SchematicAnalyzer:
         conn_primary = conn_refs[0]
         conn_pg_info = (pagemap.get("part_pages", {}).get(conn_primary) or [{}])[0]
 
-        return {
+        result = {
             "interfaceId": iface_meta["id"],
             "title": iface_meta["name"],
             "subtitle": iface_meta["badgeSub"],
@@ -908,6 +908,11 @@ class SchematicAnalyzer:
             "gpioSummary": gpio_summary,
             "ercIssues": erc_issues,
         }
+        try:
+            result["bspReview"] = self._build_bsp_review(result)
+        except Exception:
+            result["bspReview"] = None
+        return result
 
     @staticmethod
     def _resolve_human_net_name(
@@ -2476,6 +2481,967 @@ class SchematicAnalyzer:
             if n not in dedup:
                 dedup.append(n)
         return supplies, controls, dedup
+
+    # =========================================================================
+    # BSP Engineer Agent — driver bring-up / debug-perspective review
+    # =========================================================================
+    _BSP_AGENT = {
+        "id": "bsp-engineer",
+        "name": "BSP 工程师 Agent",
+        "role": "驱动调试视角",
+        "tagline": "以 BSP 驱动 bring-up / 调试视角呈现关联关系，突出必须特别处理的 PIN 与功能",
+        "avatar": "bsp",
+    }
+    _BSP_BUS_CLASSES = {"spi", "audio", "camera", "i2c", "uart", "sd", "dsi"}
+    _BSP_ROLE_LABELS = {
+        "regulator-enable": "受控供电使能",
+        "chip-enable": "芯片使能",
+        "reset": "硬件复位",
+        "mode": "模式/通道选择",
+        "irq": "中断/状态",
+        "backlight-enable": "背光使能 (BL_EN)",
+        "pwm": "背光 PWM 调光",
+        "config-bus": "配置总线",
+        "uart-data": "UART 数据通道",
+        "control": "接口控制",
+    }
+    _BSP_ROLE_MEANINGS = {
+        "regulator-enable": "先置有效电平，后级供电才有输出",
+        "chip-enable": "不使能则芯片不工作/无输出",
+        "reset": "先复位再释放，芯片才应答",
+        "mode": "决定信号走哪一路，探测前需先设定",
+        "irq": "配为输入/中断，注意触发沿与上拉",
+        "backlight-enable": "屏背光供电使能",
+        "pwm": "背光亮度 PWM 调光",
+        "config-bus": "用于扫描/配置器件（MDIO/I2C）",
+        "uart-data": "UART 数据通道（不是 GPIO）",
+        "control": "接口控制/状态引脚",
+    }
+    _BSP_ROLE_SEVERITY = {
+        "regulator-enable": "critical",
+        "chip-enable": "critical",
+        "reset": "critical",
+        "backlight-enable": "critical",
+        "mode": "warning",
+        "irq": "warning",
+        "pwm": "info",
+        "config-bus": "info",
+        "uart-data": "info",
+        "control": "info",
+    }
+    _BSP_PHASE_LABELS = {
+        "power": "供电",
+        "clock": "时钟/复位",
+        "enable": "使能/模式",
+        "pinmux": "Pinmux",
+        "controller": "控制器驱动",
+        "bridge": "桥片/PHY",
+        "irq": "中断",
+        "verify": "功能验证",
+    }
+    _BSP_DRIVER_HINTS = {
+        "uart": "serial8250 / 8250_dw → /dev/ttyS*；dts 使能对应 uart 节点并配置 pinctrl",
+        "i2c": "I2C 控制器驱动（如 i2c-mt65xx）→ /dev/i2c-*；dts 配 clock-frequency，用 i2cdetect 验证",
+        "spi": "SPI 控制器驱动（如 spi-mt65xx）；若引脚被当 GPIO 用需在 pinctrl 切回",
+        "gbe": "stmmac/eth MAC + PHY（MDIO 扫描）；确认 PHY 地址、复位与时钟",
+        "display": "DRM/KMS 显示控制器（eDP/DP TX）+ panel/backlight 节点；关注 HPD 中断与 AUX 通道",
+        "dsi": "DRM/KMS MIPI DSI + panel 节点",
+        "usb": "xHCI/DWC3 USB 控制器；VBUS 由 regulator/extcon 管理，确认端口与 PHY 模式",
+        "pwm": "PWM 控制器 + pwm-backlight；确认极性/周期/占空比",
+        "audio": "ASoC（cpu-dai / codec）；确认 MCLK/BCLK/LRCK 时钟与 DAPM 路由",
+        "camera": "MIPI CSI + 摄像头电源/复位/I2C 传感器驱动",
+        "gpio": "gpiolib / gpio-keys / leds；确认方向、有效电平、上拉与中断触发方式",
+        "key": "gpio-keys / PMIC 按键驱动",
+        "conn": "连接芯片电源/复位/时钟与固件加载",
+        "sd": "MSDC/SDHCI 控制器与 card detect",
+    }
+
+    @staticmethod
+    def _bsp_pin_class(name: str) -> str:
+        n = (name or "").upper().strip()
+        if re.match(r"^GPIO[_\d]", n):
+            return "gpio"
+        if n.startswith("DISP_PWM") or re.match(r"^PWM\d", n):
+            return "pwm"
+        if re.match(r"^UART\d+_", n):
+            return "uart"
+        if re.match(r"^(I2C\d+|SCL\d+|SDA\d+)", n):
+            return "i2c"
+        if re.match(r"^SPI[A-Z]?\d+_", n) or n.startswith("SPI_"):
+            return "spi"
+        if re.match(r"^(I2S|PCM|TDM)", n):
+            return "audio"
+        if n.startswith("CMM"):
+            return "camera"
+        if n.startswith("GBE_"):
+            return "gbe"
+        if n.startswith("USB"):
+            return "usb"
+        if n.startswith("EDP") or n.startswith("DP_") or n.startswith("DPAUX"):
+            return "display"
+        if n.startswith("DSI") or "MIPI" in n:
+            return "dsi"
+        if n.startswith("CONN_"):
+            return "conn"
+        if n.startswith("MSDC") or re.match(r"^SDC?\d", n):
+            return "sd"
+        if n.startswith(("PWRKEY", "SYSRST", "HOMEKEY")):
+            return "key"
+        return "other"
+
+    @staticmethod
+    def _bsp_role_class(role_text: str, pin_name: str = "") -> str:
+        rt = (role_text or "").upper()
+        r = f"{rt} {str(pin_name or '').upper()}"
+        if "背光使能" in r or "BL_EN" in r or "BACKLIGHT" in r:
+            return "backlight-enable"
+        if "调光" in rt or "PWM" in rt:
+            return "pwm"
+        if "复位" in rt or re.search(r"(RST|RESET)", r):
+            return "reset"
+        if "中断" in rt or "状态上报" in rt or "热插拔" in rt or "检测" in rt or "IRQ" in rt or re.search(r"\b(INT|HPD)\b", r):
+            return "irq"
+        if "模式" in rt or "通道选择" in rt or "MODE" in rt:
+            return "mode"
+        if "配置总线" in rt or "MDC" in rt or "MDIO" in rt or "I2C" in rt or re.search(r"\b(SCL|SDA)\b", r):
+            return "config-bus"
+        if "供电" in rt or "电源" in rt or "VBUS" in rt or "PWR" in rt or "使能" in rt or "ENABLE" in rt:
+            return "power-enable"
+        if "控制" in rt or "接口控制" in rt:
+            return "ctrl-or-data"
+        return "control"
+
+    @staticmethod
+    def _bsp_class_native(cls: str, category: str) -> bool:
+        cat = (category or "").lower()
+        if cls == "camera":
+            return cat == "camera"
+        if cls == "audio":
+            return cat == "audio"
+        if cls == "spi":
+            return cat == "spi"
+        if cls == "uart":
+            return cat == "uart"
+        if cls == "i2c":
+            return True
+        if cls == "dsi":
+            return cat == "display"
+        return True
+
+    @staticmethod
+    def _bsp_controller_of(pin_name: str) -> tuple[str | None, str | None]:
+        n = (pin_name or "").upper().strip()
+        if not n:
+            return None, None
+        m = re.match(r"^(UART\d+)_", n)
+        if m:
+            return m.group(1), "uart"
+        m = re.match(r"^I2C(\d+)_", n)
+        if m:
+            return f"I2C{m.group(1)}", "i2c"
+        m = re.match(r"^(SCL|SDA)(\d+)$", n)
+        if m:
+            return f"I2C{m.group(2)}", "i2c"
+        m = re.match(r"^(SPI[A-Z]?\d+)_", n)
+        if m:
+            return m.group(1), "spi"
+        if n.startswith("GBE_"):
+            return "GMAC (以太网 MAC)", "gbe"
+        if n.startswith("EDP") or n.startswith("DPAUX") or n.startswith("DP_"):
+            return "eDP/DP TX", "display"
+        if n.startswith("DSI") or n.startswith("MIPI"):
+            return "MIPI DSI", "dsi"
+        if n.startswith("USB"):
+            return "USB", "usb"
+        if n.startswith("DISP_PWM") or re.match(r"^PWM\d", n):
+            return "DISP_PWM (背光)", "pwm"
+        if re.match(r"^(I2S|PCM|TDM)", n):
+            return "I2S/PCM (Audio)", "audio"
+        if n.startswith("CMM"):
+            return "CMM (Camera 控制)", "camera"
+        if n.startswith("CONN_"):
+            return "CONN (连接芯片控制)", "conn"
+        if re.match(r"^GPIO[_\d]", n):
+            return "GPIO (gpiolib)", "gpio"
+        if n.startswith(("PWRKEY", "SYSRST", "HOMEKEY", "RESET")):
+            return "按键/复位", "key"
+        if n.startswith("MSDC"):
+            return "MSDC (SD/eMMC)", "sd"
+        return None, None
+
+    @staticmethod
+    def _bsp_pin_active_low(pin_name: str) -> bool:
+        pn = (pin_name or "").upper().strip()
+        if not pn:
+            return False
+        if pn.endswith("#") or pn.endswith("_N"):
+            return True
+        if pn.endswith("B") and len(pn) > 1:
+            return True
+        return False
+
+    @staticmethod
+    def _bsp_target_from_detail(detail: str) -> str:
+        d = (detail or "").strip()
+        if "→" not in d:
+            return ""
+        tail = d.split("→")[-1].strip()
+        if not tail:
+            return ""
+        return tail
+
+    @staticmethod
+    def _bsp_is_serial_chip(chip: dict[str, Any]) -> bool:
+        u = f"{chip.get('partName', '')} {chip.get('roleBadge', '')}".upper().replace(" ", "")
+        return any(k in u for k in ("RS-232", "USB→UART", "USB转串口", "CP210", "CH340", "CH342", "CH343", "SP3243", "MAX3232", "MAX3243", "串口桥", "UART桥"))
+
+    @staticmethod
+    def _bsp_chip_driver_hint(chip: dict[str, Any]) -> str:
+        rb = str(chip.get("roleBadge") or "")
+        u = f"{chip.get('partName', '')} {rb} {chip.get('description', '')}".upper()
+        if "FE8.1" in u or "FE2.1" in u or "集线器" in rb or "HUB" in rb:
+            return "Linux 通用 usb-hub 驱动（无需专用驱动）；确认上行口枚举、供电与晶振（如有）"
+        if "CP2102" in u or "CP210" in u:
+            return "cp210x（drivers/usb/serial/cp210x.c）→ /dev/ttyUSB*；注意 RSTB 复位脚"
+        if "CH343" in u or "CH342" in u or "CH340" in u:
+            return "ch343（drivers/usb/serial/ch343.c，Linux 5.10+ 主线；旧内核需厂商驱动）"
+        if "SP3243" in u or "MAX3232" in u or "MAX3243" in u or "RS-232" in rb:
+            return "纯硬件 RS-232 收发器，无内核驱动；由对应 UART 控制器 + tty 驱动负责"
+        if "RS0104" in u or "RS0204" in u or "TXS0104" in u or "电平转换" in rb:
+            return "纯硬件电平转换，无驱动；确认两侧 IO 电压域与方向"
+        if "ASW3742" in u or "MUX" in rb or "信号开关" in rb:
+            return "高速模拟开关 / Mux：无内核驱动，由 GPIO(SEL) 选通；先固定电平再调高速链路"
+        if "EJ899" in u or "6:4" in u or "TYPE-C" in rb or "PD" in rb:
+            return "USB-C PD / Type-C Mux 控制器；走 Type-C/TCPM 或 I2C 配置"
+        if "AN8801" in u or "以太网 PHY" in rb or "PHY" in rb:
+            return "ethernet-phy 驱动（Generic PHY 或厂商驱动）+ MDIO 扫描；PHY 地址/模式由 strap 决定"
+        if "变压器" in rb or "TRAN" in str(chip.get("partName", "")).upper():
+            return "网络隔离变压器，无驱动"
+        if "GS7632" in u or "GS7150" in u or "TPS55340" in u or "负载开关" in rb or "LDO" in rb or "升压" in rb:
+            return "regulator：用 regulator-fixed / gpio-regulator 建模，驱动里 regulator_get/enable"
+        if "GNSS" in rb or "LC79H" in u:
+            return "GNSS 模块（串口/AT 或专用驱动）；确认供电、复位与 WAKEUP 时序"
+        return "按器件型号匹配内核驱动或 i2c/spi 设备；确认供电、复位与配置总线后再 probe"
+
+    def _bsp_collect_controls(self, trace: dict[str, Any]) -> list[dict[str, Any]]:
+        controls: list[dict[str, Any]] = []
+        index: dict[tuple[str, str], dict[str, Any]] = {}
+        lane_by_id: dict[str, dict[str, Any]] = {}
+        for ln in trace.get("lanes", []) + trace.get("upstreamLanes", []):
+            if ln.get("id"):
+                lane_by_id[ln["id"]] = ln
+        conn_ref = (trace.get("connector") or {}).get("refdes", "")
+        category = str(trace.get("category") or "").lower()
+
+        def lane_target(ln: dict[str, Any]) -> str:
+            if not ln:
+                return ""
+            if ln.get("connPinLabel"):
+                cs = ln.get("connSignal") or ""
+                return f"{conn_ref}.{ln.get('connPinLabel')}" + (f" ({cs})" if cs else "")
+            if ln.get("targetBridgeRef"):
+                return f"{ln.get('targetBridgeRef')}.{ln.get('bridgeLeftPin') or ''}".strip(".")
+            return ""
+
+        def add(gpio: Any, ball: Any, net: Any, role_text: str, detail: str, lane_id: str = "",
+                shifter: Any = None, color: str = "", pin_name: str = "", chip_ref: str = "",
+                via: Any = None) -> dict[str, Any] | None:
+            g = str(gpio or "").strip()
+            if not g:
+                return None
+            b = str(ball or "").strip()
+            key = (g.upper(), b.upper())
+            if key in index:
+                c = index[key]
+                if detail and detail not in c["detail"]:
+                    c["detail"] = (c["detail"] + " ; " + detail).strip(" ;")
+                if not c.get("laneId") and lane_id:
+                    c["laneId"] = lane_id
+                    c["laneTarget"] = lane_target(lane_by_id.get(lane_id, {}))
+                if not c.get("shifter") and shifter:
+                    c["shifter"] = shifter
+                if not c.get("pinName") and pin_name:
+                    c["pinName"] = pin_name
+                if chip_ref and chip_ref not in c["refs"]:
+                    c["refs"].append(chip_ref)
+                return None
+            cls = self._bsp_pin_class(g)
+            rc = self._bsp_role_class(role_text, pin_name)
+            if cls == "uart" and rc in ("ctrl-or-data", "control", "config-bus"):
+                rc = "uart-data"
+            elif cls == "i2c" and rc in ("ctrl-or-data", "control"):
+                rc = "config-bus"
+            elif rc == "ctrl-or-data":
+                rc = "control"
+            reuse = (cls in self._BSP_BUS_CLASSES and rc not in ("uart-data", "config-bus")
+                     and not self._bsp_class_native(cls, category))
+            c = {
+                "gpio": g, "ball": b, "net": str(net or ""), "roleText": role_text or "",
+                "detail": (detail or "").strip(), "laneId": lane_id or "", "shifter": shifter or None,
+                "pinClass": cls, "role": rc, "reuse": reuse, "color": color or "",
+                "pinName": pin_name or "", "chipRef": chip_ref or "", "via": via or [],
+                "laneTarget": lane_target(lane_by_id.get(lane_id or "", {})),
+                "refs": [chip_ref] if chip_ref else [],
+            }
+            index[key] = c
+            controls.append(c)
+            return c
+
+        for g in trace.get("gpioSummary", []):
+            ln = lane_by_id.get(g.get("laneId") or "", {})
+            add(g.get("gpio"), g.get("ball"), g.get("net"), g.get("role", ""), g.get("detail", ""),
+                g.get("laneId") or "", ln.get("shifter"), g.get("color") or "")
+
+        for chip in trace.get("middleChips", []):
+            cref = chip.get("refdes", "")
+            for s in chip.get("supplies", []):
+                eg = s.get("enGpio")
+                if isinstance(eg, dict) and eg.get("gpio"):
+                    reg = s.get("regulator") or {}
+                    det = (f"控制 {reg.get('refdes', '')} 输出 {s.get('net', '')}" if reg.get("refdes")
+                           else f"使能 {s.get('net', '')} 供电")
+                    add(eg.get("gpio"), eg.get("ball"), eg.get("net"), "供电负载开关/LDO使能", det,
+                        "", eg.get("shifter") or None, "green", "", cref)
+            for p in chip.get("controlPins", []):
+                if p.get("state") != "gpio" or not p.get("gpio"):
+                    continue
+                role_map = {"enable": "使能/电源控制", "reset": "硬件复位 (RST)", "mode": "模式/通道选择",
+                            "irq": "中断/状态上报", "config": "配置总线"}
+                rt = role_map.get(str(p.get("role") or ""), "控制")
+                pn = str(p.get("pinName") or "")
+                det = f"{cref}.{p.get('pin')} ({pn})"
+                add(p.get("gpio"), p.get("ball"), p.get("net"), rt, det, "", p.get("shifter") or None,
+                    "", pn, cref, p.get("via") or [])
+
+        # Post-process: regulator hint, target, polarity
+        for c in controls:
+            det = c["detail"]
+            c["activeLow"] = self._bsp_pin_active_low(c.get("pinName") or "")
+            if not c.get("pinName") and "→" in det:
+                tail = det.split("→")[-1].strip()
+                m = re.search(r"\(([^()]+)\)\s*$", tail)
+                if m:
+                    c["pinName"] = m.group(1).strip()
+                    c["activeLow"] = self._bsp_pin_active_low(c["pinName"])
+            reg = None
+            m = re.search(r"控制\s+([A-Z]+\d+[A-Z0-9]*)\s*(?:\(([^)]*)\))?\s*输出\s*(\S+)", det)
+            if m:
+                reg = {"refdes": m.group(1), "partName": m.group(2) or "", "outNet": m.group(3)}
+            elif c["role"] == "power-enable" and c.get("laneId"):
+                ln = lane_by_id.get(c["laneId"], {})
+                rj = ln.get("regulator")
+                if isinstance(rj, dict) and rj.get("refdes"):
+                    reg = {"refdes": rj.get("refdes", ""), "partName": rj.get("partName", ""),
+                           "outNet": rj.get("outNet", "") or c.get("net", "")}
+            c["regulator"] = reg
+            c["rail"] = (reg or {}).get("outNet", "")
+            if c["role"] == "power-enable":
+                c["role"] = "regulator-enable" if reg else "chip-enable"
+            target = c.get("laneTarget") or ""
+            if c["role"] == "regulator-enable" and reg:
+                target = f"{reg.get('refdes', '')} → {c.get('rail', '')}"
+            if not target:
+                target = self._bsp_target_from_detail(det)
+            c["target"] = target
+        return controls
+
+    @staticmethod
+    def _bsp_ctrl_severity(c: dict[str, Any]) -> str:
+        sev = SchematicAnalyzer._BSP_ROLE_SEVERITY.get(c.get("role", ""), "info")
+        if c.get("reuse") and sev == "info":
+            sev = "warning"
+        return sev
+
+    def _bsp_ctrl_attention(self, c: dict[str, Any]) -> dict[str, Any] | None:
+        role = c.get("role", "")
+        if role == "uart-data":
+            return None
+        sev = self._bsp_ctrl_severity(c)
+        label = self._BSP_ROLE_LABELS.get(role, "控制")
+        g, b = c["gpio"], c["ball"]
+        ball_txt = f"({b})" if b else ""
+        tgt = c.get("target") or c.get("net") or ""
+        sh = c.get("shifter") or {}
+        sh_txt = str(sh.get("label") or "")
+        sh_mode = str(sh.get("mode") or "")
+        sh_note = f"（{sh_txt}{' · ' + sh_mode if sh_mode else ''}）" if sh_txt else ""
+        refs_txt = "/".join(c.get("refs") or [])
+        via_pass = [str(v.get("refdes")) for v in (c.get("via") or []) if isinstance(v, dict) and v.get("refdes")]
+        if role == "regulator-enable":
+            rail = c.get("rail") or ""
+            reg = c.get("regulator") or {}
+            title = f"{g} {ball_txt} 受控供电使能 → {reg.get('refdes', '')} 输出 {rail}".strip()
+            impact = f"未使能则 {rail or '后级供电'} 无输出，挂在该电源轨上的器件全部不工作/不枚举"
+            action = (f"在 probe 之前把 {g}{ball_txt} 置{'低' if c['activeLow'] else '高'}有效电平"
+                      f"（dts 用 regulator-fixed / gpio-regulator 建模）{sh_note}，再释放后级复位；量测 {rail or '输出'} 电压确认")
+        elif role == "chip-enable":
+            who = f"{refs_txt} " if refs_txt else ""
+            title = f"{g} {ball_txt} → {tgt} {label}".strip()
+            impact = f"{who}未使能时对应通道不工作/无输出（芯片处于关断或高阻）"
+            extras = []
+            pin_nm = str(c.get("pinName") or "")
+            pin_up = pin_nm.upper()
+            is_shut_pin = any(k in pin_up for k in ("OFF", "SHDN", "SHUT", "STBY", "PDN"))
+            if pin_nm:
+                if is_shut_pin and c["activeLow"]:
+                    extras.append(f"引脚 {pin_nm} 带 # 后缀（低=关断/强制关断，正常工作要求拉高）")
+                else:
+                    extras.append(f"引脚 {pin_nm} {'低有效（低=断言该功能）' if c['activeLow'] else '高有效'}")
+            if sh_txt:
+                extras.append(f"经 {sh_txt}{'（' + sh_mode + '）' if sh_mode else ''}")
+            action = f"按芯片手册把 {g}{ball_txt} 置为工作电平后再访问器件" + ("：" + "；".join(extras) if extras else "")
+            if is_shut_pin:
+                action += "；先把该脚拉高让芯片退出关断/待机，再验证输出"
+        elif role == "reset":
+            who = f"{refs_txt} " if refs_txt else ""
+            title = f"{g} {ball_txt} → {tgt} {label}".strip()
+            impact = f"{who}复位未释放（或极性搞反）时不应答：总线枚举/寄存器读取失败"
+            action = (f"先把 {g}{ball_txt} 置复位有效、延时后再释放{sh_note}；按 MOSFET 级数确认最终极性，"
+                      f"复位释放后读芯片 ID 验证")
+        elif role == "mode":
+            title = f"{g} {ball_txt} → {tgt} {label}".strip()
+            impact = "模式/通道选择电平不对时信号走错支路，设备完全不通（或选到未贴片通道）"
+            action = (f"加载驱动/发起探测前先设置 {g}{ball_txt} 到目标通道电平并保持{sh_note}；"
+                      f"可用 gpio-mux 或 early GPIO 固定电平")
+        elif role == "irq":
+            title = f"{g} {ball_txt} → {tgt} {label}".strip()
+            impact = "未配置中断/触发沿或上拉不对时，热插拔与状态事件无响应"
+            action = (f"将 {g}{ball_txt} 配为输入并声明中断（触发沿按芯片手册），必要时启用上拉{sh_note}；"
+                      f"用 /proc/interrupts 验证计数")
+        elif role == "backlight-enable":
+            title = f"{g} {ball_txt} → {tgt} 背光使能".strip()
+            impact = "不使能则背光不亮（有图像但黑屏），或上电时序不对导致闪屏"
+            action = f"在 panel/背光驱动初始化时把 {g}{ball_txt} 置有效使能{sh_note}"
+        elif role == "pwm":
+            title = f"{g} {ball_txt} → 背光 PWM 调光".strip()
+            impact = "PWM 通道/极性配错会导致亮度不可调、闪烁或反相（最亮/最暗颠倒）"
+            action = f"dts 配 pwm-backlight：pwms 指向 {g}，设置 default-brightness 并确认极性{sh_note}"
+        elif role == "config-bus":
+            title = f"{g} {ball_txt} → {tgt} {label}".strip()
+            impact = "配置总线被占用或时序/频率不对，器件无法识别、寄存器读写失败"
+            action = f"确认 {g}{ball_txt} 所属控制器的 dts 节点与频率，扫描地址/PHY ID 验证"
+        else:
+            title = f"{g} {ball_txt} → {tgt} {label}".strip()
+            impact = "接口控制/状态脚，需结合芯片手册确认方向与有效电平"
+            action = f"确认 {g}{ball_txt} 的方向（输入/输出）与有效电平，按功能在 dts/驱动中配置"
+        if via_pass:
+            action += f"；串联器件 {'/'.join(via_pass)} 贴装需确认"
+        if c.get("reuse"):
+            title = "功能脚复用 · " + title
+            action += f"；注意 {g} 是功能复用脚（原功能非 GPIO），需在 pinctrl 中切为 GPIO 或确认原控制器未占用"
+        tags = ["PIN 脚", label]
+        if c.get("reuse"):
+            tags.append("功能脚复用为 GPIO")
+        if c.get("activeLow"):
+            tags.append("低有效")
+        if sh_txt:
+            tags.append("经 MOSFET/电平转换")
+        return {
+            "severity": sev, "kind": "reuse" if c.get("reuse") else ("power" if role == "regulator-enable" else "pin"),
+            "title": title, "target": f"{g} · {b} · {c.get('net', '')}".strip(" ·"),
+            "tags": tags, "impact": impact, "action": action,
+            "lanes": [c["laneId"]] if c.get("laneId") else [], "refs": list(c.get("refs") or []),
+        }
+
+    def _build_bsp_review(self, trace: dict[str, Any]) -> dict[str, Any]:
+        soc = trace.get("soc") or {}
+        conn = trace.get("connector") or {}
+        chips = trace.get("middleChips", []) or []
+        category = str(trace.get("category") or "").lower()
+        controls = self._bsp_collect_controls(trace)
+        lane_by_id = {ln.get("id"): ln for ln in (trace.get("lanes", []) + trace.get("upstreamLanes", [])) if ln.get("id")}
+
+        # Direct connector/bridge control lanes wired straight into a repurposed SoC bus pin
+        lane_reuse: list[dict[str, Any]] = []
+        lane_reuse_pins: set[str] = set()
+        ctrl_names_seen = {c["gpio"].upper() for c in controls}
+        for ln in trace.get("lanes", []) + trace.get("upstreamLanes", []):
+            if ln.get("category") != "ctrl":
+                continue
+            sp = ln.get("socPin")
+            if not isinstance(sp, dict) or not sp.get("pinName"):
+                continue
+            pn = str(sp["pinName"]).upper()
+            if pn in ctrl_names_seen or ln.get("gpioPill"):
+                continue
+            cls = self._bsp_pin_class(pn)
+            if cls == "gpio":
+                continue
+            sig_text = f"{ln.get('netRight', '')} {ln.get('bridgeLeftPin', '')} {ln.get('connSignal', '')}".upper()
+            bus_reuse = cls in self._BSP_BUS_CLASSES and not self._bsp_class_native(cls, category)
+            ctrl_reuse = bool(re.search(r"(RST|RESET|PDN|SHDN|SHUT|STBY|SEL|MODE)", sig_text)) and not bool(
+                re.search(r"(RST|RESET|PDN|SHDN|SHUT|STBY|SEL|MODE)", pn))
+            if not (bus_reuse or ctrl_reuse):
+                continue
+            if ln.get("connPinLabel"):
+                where = f"{conn.get('refdes', '')}.{ln.get('connPinLabel')} ({ln.get('connSignal', '')})"
+                sig_label = str(ln.get("connSignal") or ln.get("connPinLabel") or "")
+            else:
+                where = f"{ln.get('targetBridgeRef', '')}.{ln.get('bridgeLeftPin', '')}"
+                m_pin = re.search(r"\(([^()]+)\)", str(ln.get("bridgeLeftPin") or ""))
+                sig_label = m_pin.group(1) if m_pin else str(ln.get("netRight") or "")
+            lane_reuse_pins.add(pn)
+            lane_reuse.append({
+                "severity": "warning", "kind": "reuse",
+                "title": f"功能脚复用 · {where} 直连 SoC {sp['pinName']} ({sp.get('ball', '')})",
+                "target": f"{sp['pinName']} · {sp.get('ball', '')}", "tags": ["PIN 脚", "功能脚复用", "SoC 功能脚"],
+                "impact": f"SoC 的 {sp['pinName']} 属于 {cls} 功能脚，却直接用作 {sig_label} 控制/状态信号；按原控制器功能配置会导致该脚被占用、信号不通",
+                "action": f"在 pinctrl 中把 {sp.get('ball', '')} 配为 GPIO（方向按信号定义），确认原 {cls} 控制器未占用该脚；通过 {ln.get('netRight', '')} 量测/读电平验证",
+                "lanes": [ln.get("id", "")] if ln.get("id") else [], "refs": [sp.get("ball", "")] if sp.get("ball") else [],
+            })
+
+        # ---- SoC pins & controller groups (driver-stack perspective) ----
+        soc_pins: dict[str, dict[str, Any]] = {}
+
+        def add_soc_pin(pin_name: Any, ball: Any, net: Any) -> None:
+            pn = str(pin_name or "").strip()
+            b = str(ball or "").strip()
+            if not pn:
+                return
+            k = b or pn
+            if k not in soc_pins:
+                soc_pins[k] = {"pinName": pn, "ball": b, "net": str(net or "")}
+
+        for ln in trace.get("lanes", []) + trace.get("upstreamLanes", []):
+            sp = ln.get("socPin")
+            if isinstance(sp, dict) and sp.get("pinName"):
+                add_soc_pin(sp.get("pinName"), sp.get("ball"), sp.get("net"))
+            gp = ln.get("gpioPill")
+            if isinstance(gp, dict) and gp.get("gpio"):
+                add_soc_pin(gp.get("gpio"), gp.get("ball"), gp.get("net"))
+        for g in trace.get("gpioSummary", []):
+            add_soc_pin(g.get("gpio"), g.get("ball"), g.get("net"))
+
+        gpio_driven = {c["gpio"].upper() for c in controls if c["role"] not in ("uart-data", "config-bus", "pwm")} | lane_reuse_pins
+        ctrl_groups: dict[str, dict[str, Any]] = {}
+        for sp in soc_pins.values():
+            if sp["pinName"].upper() in gpio_driven:
+                cname, kind = "GPIO (gpiolib)", "gpio"
+            else:
+                cname, kind = self._bsp_controller_of(sp["pinName"])
+            if not cname:
+                continue
+            grp = ctrl_groups.setdefault(cname, {"name": cname, "kind": kind, "pins": [], "balls": []})
+            if sp["pinName"] not in grp["pins"]:
+                grp["pins"].append(sp["pinName"])
+            if sp["ball"] and sp["ball"] not in grp["balls"]:
+                grp["balls"].append(sp["ball"])
+
+        ctrl_order = {"display": 1, "dsi": 2, "usb": 3, "gbe": 4, "uart": 5, "i2c": 6, "spi": 7,
+                      "camera": 8, "audio": 9, "pwm": 10, "gpio": 11, "key": 12, "conn": 13, "sd": 14}
+        sorted_ctrls = sorted(ctrl_groups.values(), key=lambda x: (ctrl_order.get(x["kind"], 50), x["name"]))
+        soc_label = f"{soc.get('refdes', 'SoC')} · {soc.get('partName', 'SoC')}"
+
+        driver_stack: list[dict[str, Any]] = []
+        for grp in sorted_ctrls:
+            driver_stack.append({
+                "layer": "SoC 控制器", "kind": grp["kind"], "name": grp["name"], "chip": soc_label,
+                "pins": grp["pins"][:10], "balls": grp["balls"][:10],
+                "driver": self._BSP_DRIVER_HINTS.get(grp["kind"], "确认控制器节点与 pinctrl"),
+                "badge": "",
+            })
+        for ch in chips:
+            driver_stack.append({
+                "layer": "转换/桥接芯片", "kind": "chip", "name": f"{ch.get('refdes', '')} · {ch.get('partName', '')}",
+                "chip": ch.get("refdes", ""), "badge": ch.get("roleBadge", ""),
+                "pins": [str(p.get("pinName") or "") for p in ch.get("relatedPins", [])][:8], "balls": [],
+                "driver": self._bsp_chip_driver_hint(ch), "bspCritical": bool(ch.get("bspCritical")),
+            })
+
+        # ---- relations (control links from the driver's perspective) ----
+        relations: list[dict[str, Any]] = []
+        for c in controls:
+            role = c["role"]
+            sh = c.get("shifter") or {}
+            parts = []
+            if sh.get("label"):
+                parts.append(str(sh["label"]) + (f"（{sh['mode']}）" if sh.get("mode") else ""))
+            vias = [str(v.get("refdes")) for v in (c.get("via") or []) if isinstance(v, dict) and v.get("refdes")]
+            if vias:
+                parts.append("串联 " + "/".join(vias))
+            via_txt = " + ".join(parts) if parts else "直连"
+            relations.append({
+                "gpio": c["gpio"], "ball": c["ball"], "net": c["net"],
+                "from": f"{c['gpio']} ({c['ball']})" if c["ball"] else c["gpio"],
+                "via": via_txt, "to": c.get("target") or c["net"], "role": role,
+                "roleLabel": self._BSP_ROLE_LABELS.get(role, "控制"),
+                "meaning": self._BSP_ROLE_MEANINGS.get(role, ""),
+                "reuse": bool(c.get("reuse")), "activeLow": bool(c.get("activeLow")),
+                "severity": self._bsp_ctrl_severity(c), "laneId": c.get("laneId") or "",
+                "chipRefs": list(c.get("refs") or []),
+            })
+        relations.sort(key=lambda r: ({"critical": 0, "warning": 1, "info": 2}.get(r["severity"], 3), 0 if r["role"] != "uart-data" else 1))
+
+        # ---- attention items ----
+        attention: list[dict[str, Any]] = []
+        for c in controls:
+            it = self._bsp_ctrl_attention(c)
+            if it:
+                attention.append(it)
+
+        # ERC findings grouped
+        erc_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for e in trace.get("ercIssues", []) or []:
+            code = str(e.get("code") or "")
+            key = (code or str(e.get("title") or ""), str(e.get("severity") or "warning"))
+            erc_groups.setdefault(key, []).append(e)
+        for (code, sev0), items in erc_groups.items():
+            n = len(items)
+            e0 = items[0]
+            if code == "connector.nonstandard_hv":
+                attention.append({
+                    "severity": "critical", "kind": "reuse", "title": str(e0.get("title") or "非标高压复用风险"),
+                    "target": str(e0.get("targetRef") or ""), "tags": ["ERC", "接口复用", "烧毁风险"],
+                    "impact": str(e0.get("detail") or ""),
+                    "action": "整机只配专用线材/屏线并在结构上防呆；BSP 无法用软件规避，bring-up 前务必确认，严禁盲插通用线缆",
+                    "lanes": [], "refs": [str(e0.get("targetRef") or "")] if e0.get("targetRef") else [],
+                })
+            elif code == "diff.polarity_swap":
+                first_titles = "；".join(str(i.get("title") or "") for i in items[:2])
+                refs_in = []
+                for i in items:
+                    tr0 = str(i.get("targetRef") or "")
+                    if tr0 and tr0 not in refs_in:
+                        refs_in.append(tr0)
+                pair = re.search(r"([A-Za-z]+\d+)\.\S+\s*\([PN]\)\s*↔\s*([A-Za-z]+\d+)\.", str(e0.get("title") or ""))
+                pair_txt = f"{pair.group(1)} ↔ {pair.group(2)}" if pair else "差分对"
+                attention.append({
+                    "severity": "warning", "kind": "erc",
+                    "title": f"差分极性交叉/反接 ×{n}（{pair_txt}）",
+                    "target": "、".join(dict.fromkeys(refs_in[:4])) or pair_txt, "tags": ["ERC", "差分极性"],
+                    "impact": f"{first_titles}。P/N 交叉若 PHY 不支持自动极性纠正（Auto MDI-X / polarity swap）会导致链路不通或误码",
+                    "action": "查 PHY 手册确认是否默认开启自动极性纠正；否则改原理图交叉或由驱动写 PHY 寄存器做 polarity swap，并在 bring-up 时用 ethtool/眼图确认链路质量",
+                    "lanes": [], "refs": refs_in[:4],
+                })
+            elif code == "symbol.pin_semantic_mismatch":
+                attention.append({
+                    "severity": "warning" if sev0 != "error" else "critical", "kind": "erc",
+                    "title": str(e0.get("title") or "符号引脚语义错位") + (f" ×{n}" if n > 1 else ""),
+                    "target": "", "tags": ["ERC", "符号错位"],
+                    "impact": str(e0.get("detail") or ""),
+                    "action": "原理图符号复用导致引脚名与真实功能不一致：以网络实际连接为准，驱动按真实功能（LDO 使能/控制）配置，勿被符号名误导",
+                    "lanes": [], "refs": [],
+                })
+            else:
+                att_sev = {"error": "critical", "warning": "warning", "info": "info"}.get(sev0, "warning")
+                attention.append({
+                    "severity": att_sev, "kind": "erc",
+                    "title": str(e0.get("title") or code) + (f" ×{n}" if n > 1 else ""),
+                    "target": "", "tags": ["ERC"], "impact": str(e0.get("detail") or ""),
+                    "action": "按 ERC 提示核查硬件连接；软件侧确认对应网络/引脚是否影响驱动探测",
+                    "lanes": [], "refs": [],
+                })
+
+        # Direct SoC-function-pin reuse on control lanes
+        attention.extend(lane_reuse)
+
+        # Serial bridge / console reuse & multi-bridge conflicts
+        serial_like = [ch for ch in chips if self._bsp_is_serial_chip(ch)]
+        usb_serial = [ch for ch in serial_like if "RS-232" not in f"{ch.get('partName', '')} {ch.get('roleBadge', '')}".upper()]
+        if serial_like and category not in ("uart",):
+            refs = [ch.get("refdes", "") for ch in serial_like]
+            chips_txt = "、".join(f"{ch.get('refdes', '')} {ch.get('partName', '')}" for ch in serial_like[:3])
+            pin_hits, lane_hits = [], []
+            for ln in trace.get("lanes", []):
+                if ln.get("bridgeRef") in refs:
+                    pin_hits.append(f"{ln.get('connPinLabel', '')} {ln.get('connSignal', '')}".strip())
+                    if ln.get("id"):
+                        lane_hits.append(ln["id"])
+            pins_txt = "、".join(dict.fromkeys(pin_hits[:4]))
+            attention.append({
+                "severity": "critical" if category in ("display", "usb") else "warning", "kind": "reuse",
+                "title": f"接口复用为串口通道：{chips_txt}",
+                "target": pins_txt, "tags": ["功能复用", "串口/调试口"],
+                "impact": f"{trace.get('subtitle', '')} 本非串口接口，但 {pins_txt or '部分引脚'} 经 {chips_txt} 接到 SoC UART；外接显示器/设备会与调试串口冲突，甚至互相损坏",
+                "action": "确认复用是产品设计（如工控调试口）；BSP 只使能需要的 UART 节点，避免把该串口 console 与显示/USB 同时启用；调试时勿热插拔外设",
+                "lanes": lane_hits[:3], "refs": refs,
+            })
+        if len(usb_serial) >= 2:
+            refs = [ch.get("refdes", "") for ch in usb_serial]
+            names = "、".join(f"{ch.get('refdes', '')} {ch.get('partName', '')}" for ch in usb_serial[:4])
+            attention.append({
+                "severity": "warning", "kind": "conflict",
+                "title": f"同一接口并联 {len(usb_serial)} 颗 USB 转串口桥片：{names}",
+                "target": "、".join(refs), "tags": ["二选一/兼容贴片", "桥片"],
+                "impact": "同一条 UART/USB 通道挂多颗桥片（兼容贴片/BOM 二选一）：实际只贴一颗时另一颗不枚举；若都贴上会出现两个 ttyUSB 争用同一 UART",
+                "action": "核对 BOM/贴片与 0Ω 跳线电阻；驱动同时编入 ch343 与 cp210x（或按实际裁剪），用 lsusb -t / ls /dev/ttyUSB* 确认只出现预期设备",
+                "lanes": [], "refs": refs,
+            })
+
+        # Fixed strap / mode pins
+        strap_lines: list[str] = []
+        strap_refs: list[str] = []
+        for ch in chips:
+            for p in ch.get("controlPins", []):
+                if p.get("state") in ("fixed_high", "fixed_low") and p.get("role") == "mode":
+                    lvl = "高" if p.get("state") == "fixed_high" else "低"
+                    strap_lines.append(f"{ch.get('refdes', '')}.{p.get('pinName', '')}={lvl}（{p.get('note', '') or '固定电平'}）")
+                    if ch.get("refdes") not in strap_refs:
+                        strap_refs.append(ch.get("refdes", ""))
+        if strap_lines:
+            attention.append({
+                "severity": "info", "kind": "strap",
+                "title": f"strap/固定电平配置脚 {len(strap_lines)} 个：{'；'.join(strap_lines[:3])}" + ("…" if len(strap_lines) > 3 else ""),
+                "target": "、".join(strap_refs), "tags": ["固定电平", "Strap"],
+                "impact": "上电复位时被采样，决定 PHY 地址/工作模式或通道默认态；驱动无法用软件改写（除非可改上下拉）",
+                "action": "按实际上下拉配置驱动（如 PHY 地址、MDIO 扫描范围、默认通道）；不要把这些脚当 GPIO 输出翻转",
+                "lanes": [], "refs": strap_refs,
+            })
+
+        # Unresolved input-like control pins (noise filtered)
+        unresolved: list[str] = []
+        for ch in chips:
+            for p in ch.get("controlPins", []):
+                if p.get("state") != "unresolved":
+                    continue
+                pn = str(p.get("pinName") or "").upper()
+                if any(k in pn for k in ("SUSPEND", "HPD", "ACT", "CEC", "SPI", "CS")):
+                    continue
+                if re.search(r"(RST|RESET|ENABLE|^EN|MODE|SEL|OE|STBY|PDN|SHDN|FORCE)", pn):
+                    unresolved.append(f"{ch.get('refdes', '')}.{p.get('pinName', '')}（{p.get('net', '') or 'NC'}）")
+        if unresolved:
+            attention.append({
+                "severity": "warning", "kind": "pin",
+                "title": f"未解析的控制脚 {len(unresolved)} 个：{'、'.join(unresolved[:4])}",
+                "target": "", "tags": ["未解析", "需硬件确认"],
+                "impact": "这些控制脚既未追到 SoC GPIO，也不是明确的固定电平（可能悬空/外部电路/NC）；若实际需要控制则驱动会缺配置",
+                "action": "查原理图确认是 NC 还是外接电路；若需控制则补 GPIO 并在驱动中处理，否则确保默认上下拉使芯片处于期望状态",
+                "lanes": [], "refs": [],
+            })
+
+        # Debug UART console presence
+        for grp in ctrl_groups.values():
+            if grp["name"] == "UART0":
+                attention.append({
+                    "severity": "info", "kind": "function",
+                    "title": f"调试串口 UART0：{'、'.join(grp['pins'][:4])}",
+                    "target": "、".join(grp["balls"][:4]), "tags": ["Console", "调试串口"],
+                    "impact": "通常作为启动 console/登录串口（经电平转换到 DEBUG 排针），内核日志与 getty 会占用",
+                    "action": "确认内核 console 参数与 getty 配置；应用层不要重复打开；如需复用为普通串口先关闭 console",
+                    "lanes": [], "refs": [],
+                })
+
+        # Sort attention (critical > warning > info, stable within group), assign ids
+        sev_rank = {"critical": 0, "warning": 1, "info": 2}
+        attention.sort(key=lambda a: sev_rank.get(a.get("severity"), 3))
+        for i, a in enumerate(attention, 1):
+            a["id"] = f"att_{i}"
+            a.setdefault("lanes", [])
+            a.setdefault("refs", [])
+            a.setdefault("target", "")
+
+        # ---- Bring-up steps ----
+        steps: list[dict[str, Any]] = []
+
+        def add_step(phase: str, title: str, detail: str, verify: str, lane: str = "",
+                     pins: Any = None, severity: str = "normal") -> None:
+            steps.append({
+                "order": len(steps) + 1, "phase": phase,
+                "phaseLabel": self._BSP_PHASE_LABELS.get(phase, phase),
+                "title": title, "detail": detail, "verify": verify,
+                "laneId": lane or "", "pins": list(pins or []), "severity": severity,
+            })
+
+        def gb(c: dict[str, Any]) -> str:
+            return f"{c['gpio']}({c['ball']})" if c.get("ball") else c["gpio"]
+
+        # 1) power
+        reg_enables = [c for c in controls if c["role"] == "regulator-enable"]
+        for c in reg_enables:
+            reg = c.get("regulator") or {}
+            rail = c.get("rail") or ""
+            sh = c.get("shifter") or {}
+            affected = sorted({f"{ch.get('refdes', '')}" for ch in chips
+                               for s in ch.get("supplies", []) if s.get("net") == rail})
+            aff_txt = f"；该轨还给 {'、'.join(affected)} 供电" if affected else ""
+            add_step("power",
+                     f"拉{'低' if c['activeLow'] else '高'} {gb(c)} → {reg.get('refdes', '')} 输出 {rail}",
+                     f"{c['gpio']} 控制 {reg.get('refdes', '')} ({reg.get('partName', '')}) 输出 {rail}{aff_txt}；"
+                     f"用 regulator-fixed/gpio-regulator 建模，probe 前先使能"
+                     + (f"，经 {sh.get('label')}（{sh.get('mode', '')}）" if sh.get("label") else ""),
+                     f"万用表量测 {rail} 电压正常后再访问后级器件 / 释放后级复位",
+                     c.get("laneId") or "", [f"{c['gpio']} · {c['ball']}"], "critical")
+        if not reg_enables:
+            rails: list[str] = []
+            for ln in trace.get("lanes", []):
+                n = str(ln.get("netRight") or "")
+                if ln.get("category") == "power" and n and n not in rails and not n.startswith("GND"):
+                    rails.append(n)
+            for ch in chips:
+                for s in ch.get("supplies", []):
+                    n = str(s.get("net") or "")
+                    if n and not re.match(r"^N\d{5,}$", n) and n not in rails and not n.startswith("+"):
+                        rails.append(n)
+            if rails:
+                add_step("power", f"确认供电轨就绪：{'、'.join(rails[:5])}",
+                         f"未发现受 GPIO 控制的供电使能，本接口供电来自板级常开电源/PMIC；共涉及 {len(rails)} 路电源",
+                         f"上电后先量测 {'、'.join(rails[:3])} 电压是否正常", "", rails[:5])
+
+        # 2) clock / reset
+        resets = [c for c in controls if c["role"] == "reset"]
+        crystals = [(ch.get("refdes", ""), ch.get("crystal")) for ch in chips if ch.get("crystal")]
+        for c in resets:
+            sh = c.get("shifter") or {}
+            add_step("clock", f"释放复位：{gb(c)} → {c.get('target') or c['net']}",
+                     f"先置复位有效、延时后释放"
+                     + (f"；经 {sh.get('label')}（{sh.get('mode', '')}），注意实际极性" if sh.get("label") else "")
+                     + f"；目标 {c.get('target') or c['net']}",
+                     "复位释放后读取芯片 ID/寄存器或观察总线枚举成功",
+                     c.get("laneId") or "", [f"{c['gpio']} · {c['ball']}"], "critical")
+        if crystals:
+            add_step("clock", "确认桥片时钟：" + "、".join(f"{r} {x}" for r, x in crystals),
+                     "桥片/PHY 依赖外部晶振或时钟输入，无时钟时总线无响应",
+                     "示波器量测晶振/时钟脚起振，或读芯片状态寄存器", "", [str(x) for _, x in crystals])
+
+        # 3) enable / mode
+        en_mode = [c for c in controls if c["role"] in ("chip-enable", "mode", "backlight-enable")]
+        if en_mode:
+            names = "、".join(gb(c) for c in en_mode[:6])
+            lines = []
+            for c in en_mode:
+                sh = c.get("shifter") or {}
+                pin_txt = ""
+                if c.get("pinName"):
+                    pin_txt = f"，引脚 {c['pinName']} {'低有效' if c['activeLow'] else '高有效'}"
+                if c["role"] == "mode":
+                    lvl_txt = "置目标通道电平"
+                elif c["role"] == "chip-enable":
+                    lvl_txt = "按手册置工作电平" + pin_txt
+                else:
+                    lvl_txt = "置有效使能"
+                lines.append(f"{gb(c)} → {c.get('target') or c['net']}（{self._BSP_ROLE_LABELS.get(c['role'], '')}，{lvl_txt}"
+                             + (f"，经 {sh.get('label')}" if sh.get("label") else "") + "）")
+            add_step("enable", f"配置使能/模式脚：{names}", "；".join(lines[:6]),
+                     "按目标通道/功能置位后确认桥片使能或链路选通（必要时万用表量测对应引脚电平）",
+                     en_mode[0].get("laneId") or "", [f"{c['gpio']} · {c['ball']}" for c in en_mode[:6]],
+                     "critical" if any(c["role"] in ("chip-enable", "backlight-enable") for c in en_mode) else "normal")
+
+        # 4) pinmux
+        reused = [c for c in controls if c.get("reuse")]
+        ctrl_names = [g["name"] for g in sorted_ctrls if g["kind"] != "gpio"]
+        pm_parts = []
+        if ctrl_names:
+            pm_parts.append("控制器功能脚：" + "、".join(ctrl_names[:6]))
+        if reused:
+            pm_parts.append("功能复用为 GPIO 控制：" + "、".join(
+                f"{c['gpio']}({c['ball']})→{self._BSP_ROLE_LABELS.get(c['role'], '')}" for c in reused[:6]))
+        if pm_parts:
+            add_step("pinmux", "配置 pinctrl 引脚复用", "；".join(pm_parts) +
+                     "；在 dts pinctrl 节点把每个 ball 切到目标功能（GPIO 输出或控制器功能）",
+                     "读 /sys/kernel/debug/pinctrl/*/pinmux-pins 确认 ball 复用值符合预期",
+                     "", [f"{c['gpio']} · {c['ball']}" for c in reused[:6]])
+
+        # 5) controller drivers
+        ctrl_entries = [d for d in driver_stack if d["layer"] == "SoC 控制器" and d["kind"] != "gpio"]
+        if ctrl_entries:
+            names = "、".join(d["name"] for d in ctrl_entries[:6])
+            detail = "；".join(f"{d['name']}（{', '.join(d['balls'][:3]) or '—'}）→ {d['driver']}" for d in ctrl_entries[:4])
+            verify_map = {
+                "display": "cat /sys/class/drm/card*/status = connected，dmesg 无 AUX/HPD 超时",
+                "dsi": "DRM 识别到 DSI panel，画面正常",
+                "usb": "lsusb / lsusb -t 枚举正常，dmesg 无枚举失败",
+                "gbe": "ip link 为 UP，ethtool 显示 link up 与速率",
+                "uart": "ls /dev/ttyS* 存在，环回收发正常",
+                "i2c": "i2cdetect -l 列出控制器，可扫描到器件地址",
+                "spi": "spi 设备探测成功（/dev/spidev* 或 dmesg）",
+                "pwm": "/sys/class/pwm 通道可导出并调占空比",
+                "camera": "media-ctl/v4l2 设备节点出现，抓流正常",
+                "audio": "aplay -l 看到声卡，播放在 DAPM 路由下正常",
+                "gpio": "gpioinfo / /sys/class/gpio 可申请并控制",
+                "key": "evtest 捕获按键事件",
+                "conn": "连接芯片固件加载成功、电源/复位时序正常",
+                "sd": "/dev/mmcblk* 识别到卡",
+            }
+            vlines = [verify_map[d["kind"]] for d in ctrl_entries[:3] if d["kind"] in verify_map]
+            add_step("controller", f"使能 SoC 控制器：{names}", detail,
+                     "；".join(vlines) or "确认控制器 probe 成功、设备节点出现", "", [d["name"] for d in ctrl_entries[:6]])
+
+        # 6) bridge / PHY chips
+        if chips:
+            names = "、".join(f"{ch.get('refdes', '')} {ch.get('partName', '')}" for ch in chips[:5])
+            detail = "；".join(f"{ch.get('refdes', '')} {ch.get('partName', '')}（{ch.get('roleBadge', '')}）：{self._bsp_chip_driver_hint(ch)}"
+                              for ch in chips[:5])
+            chip_hints = [self._bsp_chip_driver_hint(ch).lower() for ch in chips]
+            vparts = []
+            if any("usb-hub" in h or "cp210" in h or "ch343" in h for h in chip_hints):
+                vparts.append("lsusb -t 查看 Hub/桥片枚举层级与下游设备")
+            if any("ethernet-phy" in h or "mdio" in h for h in chip_hints):
+                vparts.append("dmesg 确认 PHY ID 与 link up，ethtool 查看协商速率")
+            if any("regulator" in h for h in chip_hints):
+                vparts.append("regulator_summary 查看使能计数与输出电压")
+            vparts.append("dmesg | grep -iE 'probe|ttyUSB|hub|phy' 无 -ENODEV / -EPROBE_DEFER")
+            add_step("bridge", f"驱动/枚举桥片与 PHY：{names}", detail, "；".join(vparts),
+                     "", [ch.get("refdes", "") for ch in chips[:6]],
+                     "critical" if any(ch.get("bspCritical") for ch in chips) else "normal")
+
+        # 7) irq / hotplug
+        irqs = [c for c in controls if c["role"] == "irq"]
+        if irqs:
+            names = "、".join(gb(c) for c in irqs[:6])
+            detail = "；".join(f"{gb(c)} → {c.get('target') or c['net']}" for c in irqs[:6])
+            add_step("irq", f"配置中断/热插拔脚：{names}", detail + "；配为输入并按芯片手册设置触发沿/上拉",
+                     "cat /proc/interrupts 确认中断计数随插拔/事件递增",
+                     irqs[0].get("laneId") or "", [f"{c['gpio']} · {c['ball']}" for c in irqs[:6]])
+
+        # 8) verify
+        kinds = {d["kind"] for d in driver_stack}
+        vlines2 = []
+        if "display" in kinds or "dsi" in kinds:
+            vlines2.append("显示：/sys/class/drm/card*/status = connected，能读 EDID 且画面稳定无闪屏")
+        if "usb" in kinds:
+            vlines2.append("USB：lsusb -t 层级正确，热插拔可识别")
+        if "gbe" in kinds:
+            vlines2.append("以太网：ip link 为 UP，ethtool 显示协商速率，ping 通")
+        if "uart" in kinds or any(c["role"] == "uart-data" for c in controls):
+            vlines2.append("串口：短接 TX/RX 环回收发正常，或接 PC 终端收发无误码")
+        if any(c["role"] in ("pwm", "backlight-enable") for c in controls):
+            vlines2.append("背光：/sys/class/backlight 调亮度生效，PWM 占空比随亮度变化")
+        if not vlines2:
+            vlines2.append("按接口功能触发并量测对应控制脚电平变化，确认驱动 probe 与用户态设备节点出现")
+        add_step("verify", "功能环回与验收", "；".join(vlines2),
+                 "dmesg 无报错、设备节点与用户态功能正常")
+
+        # ---- checklist (compact self-check derived from step verifies) ----
+        checklist = [{"order": s["order"], "phase": s["phaseLabel"], "text": s["verify"], "severity": s["severity"]} for s in steps]
+        for a in attention:
+            if a["severity"] == "critical" and len(checklist) < 14:
+                checklist.append({"order": len(checklist) + 1, "phase": "关键项", "text": a["action"], "severity": "critical"})
+
+        counts = {sv: sum(1 for a in attention if a["severity"] == sv) for sv in ("critical", "warning", "info")}
+        ctrl_names_all = [g["name"] for g in sorted_ctrls if g["kind"] != "gpio"]
+        chip_names = [f"{ch.get('refdes', '')} {ch.get('partName', '')}" for ch in chips]
+        reuse_cnt = sum(1 for c in controls if c.get("reuse")) + len(lane_reuse_pins)
+        ctrl_cnt = sum(1 for c in controls if c["role"] != "uart-data")
+        if not controls and not chips:
+            summary = (f"从 BSP 驱动调试视角：{trace.get('title', '')} 为电源/直连类接口，未发现 SoC 控制脚与转换芯片；"
+                       f"BSP 侧无需额外 GPIO 配置，按供电/上电时序确认即可。")
+        else:
+            chips_clause = (f"经 {len(chip_names)} 颗转换/桥接芯片（{'、'.join(chip_names[:3])}{' 等' if len(chip_names) > 3 else ''}）到 {conn.get('refdes', '接口')}"
+                            if chip_names else f"直接连到 {conn.get('refdes', '接口')}（无中间转换芯片）")
+            summary = (
+                f"从 BSP 驱动调试视角：{soc_label} 侧涉及 {'、'.join(ctrl_names_all[:4]) or 'GPIO 控制'}，"
+                f"{chips_clause}；"
+                f"共识别 {ctrl_cnt} 个控制脚" + (f"，其中 {reuse_cnt} 个是功能脚复用为 GPIO" if reuse_cnt else "") +
+                f"。先处理 {counts['critical']} 项关键项，再关注 {counts['warning']} 项注意项，按下方 bring-up 顺序逐项验证。"
+            )
+        headline = (f"{counts['critical']} 关键 · {counts['warning']} 注意 · {counts['info']} 提示")
+        return {
+            "agent": dict(self._BSP_AGENT),
+            "interfaceId": trace.get("interfaceId", ""),
+            "title": trace.get("title", ""),
+            "headline": headline,
+            "summary": summary,
+            "stats": {
+                "critical": counts["critical"], "warning": counts["warning"], "info": counts["info"],
+                "gpio": ctrl_cnt, "reused": reuse_cnt, "chips": len(chips),
+                "controllers": len(sorted_ctrls), "steps": len(steps), "relations": len(relations),
+            },
+            "attention": attention,
+            "relations": relations,
+            "driverStack": driver_stack,
+            "bringup": steps,
+            "checklist": checklist,
+        }
 
     def _check_erc_and_domain_rules(
         self,

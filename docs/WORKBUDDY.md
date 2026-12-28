@@ -204,7 +204,8 @@ because strictMcpConfig is enabled`。桌面端所有会话都走 strict 模式�
 
 ## 验证清单
 
-1. `curl http://127.0.0.1:18765/` 返回 200（页面约 307 KB）。
+1. `curl http://127.0.0.1:18765/` 返回 200（页面约 336 KB）。
 2. 重启后 `daemon.log` 出现 `[ext-scan] - nettrace @ ...\extensions-dev\nettrace`。
 3. 左侧「发现 → 自定义菜单」出现「NetTrace 原理图透视」，拖到左侧栏后点击可加载界面。
-4. 新会话里工具列表包含 `mcp__app__open_nettrace` 等 9 个工具。
+4. 新会话里工具列表包含 `mcp__app__open_nettrace` 等 10 个工具（含 `bsp_engineer_review`）。
+5. 打开接口后，顶栏出现「BSP 工程师 Agent」按钮，点击展开右侧审图面板（`app_get_state` 返回 `agentOpen: true`）。

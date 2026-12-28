@@ -53,6 +53,7 @@ class NetTraceEngine:
 
         self.current_dsn: str | None = None
         self.current_interface_id: str | None = None
+        self.agent_open = False
         # 从磁盘恢复上次会话（即使服务随 WorkBuddy 重启，重新打开也能回到原图）
         try:
             if self.session_file.is_file():
@@ -379,6 +380,7 @@ class NetTraceEngine:
             "board": board_summary,
             "selectedInterfaceId": self.current_interface_id,
             "activeTrace": active_trace,
+            "agentOpen": bool(getattr(self, "agent_open", False)),
             "mcpLogs": list(self.mcp.call_logs)[:30],
             "error": error_msg,
         }
@@ -437,12 +439,13 @@ def build_tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "open_nettrace",
             "title": "NetTrace 原理图透视",
-            "description": "打开 NetTrace 原理图链路透视插件 WebUI 页面。可拖入或指定 .DSN 原理图文件，可视化呈现 eDP、MiniDP、USB、串口、网口等全部对外接口跨页连接至 SoC 的完整引脚链路、转换芯片、GPIO 控制、背光与 ERC 诊断。",
+            "description": "打开 NetTrace 原理图链路透视插件 WebUI 页面。可拖入或指定 .DSN 原理图文件，可视化呈现 eDP、MiniDP、USB、串口、网口等全部对外接口跨页连接至 SoC 的完整引脚链路、转换芯片、GPIO 控制、背光与 ERC 诊断。传入 agent=\"bsp\" 时以「BSP 工程师 Agent」驱动调试视角打开并展开审图面板。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "dsn_path": {"type": "string", "description": "可选，本地 .DSN 原理图文件路径"},
                     "interface_id": {"type": "string", "description": "可选，默认选中的对外接口 ID（如 EDP、MINIDP1、USB-C2、COM1、USB1、LAN1）"},
+                    "agent": {"type": "string", "description": "可选视角：bsp = 以 BSP 工程师 Agent（驱动调试视角）打开审图面板"},
                 },
             },
             "_meta": pane_meta,
@@ -468,6 +471,19 @@ def build_tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "dsn_path": {"type": "string", "description": "原理图 .DSN 文件绝对路径"},
                     "interface_id": {"type": "string", "description": "接口编号，例如 EDP、MINIDP1、USB-C2、USB1、COM1、LAN1、CAMERA"},
+                },
+                "required": ["dsn_path", "interface_id"],
+            },
+        },
+        {
+            "name": "bsp_engineer_review",
+            "title": "BSP 工程师 Agent 审图（驱动调试视角）",
+            "description": "以插件内置的「BSP 工程师 Agent」角色，从驱动 bring-up / 调试视角输出指定对外接口的关联关系：特别注意的 PIN 脚/功能（关键/注意/提示分级）、SoC 引脚→控制/电平转换电路→器件引脚关联、驱动栈（SoC 控制器/桥片驱动提示）、Bring-up 调试顺序与自检清单。AI 分析原理图时应调用本工具并采用其结论，同时在插件中打开 BSP Agent 面板。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dsn_path": {"type": "string", "description": "原理图 .DSN 文件绝对路径"},
+                    "interface_id": {"type": "string", "description": "接口编号，例如 MINIDP1、EDP、USB1、COM1、LAN1、CAMERA"},
                 },
                 "required": ["dsn_path", "interface_id"],
             },
@@ -560,8 +576,61 @@ def _state_summary_text(state: dict[str, Any]) -> str:
     return "NetTrace 原理图链路透视面板已就绪，请拖入 .DSN 原理图文件。"
 
 
+def _bsp_review_markdown(trace: dict[str, Any], review: dict[str, Any]) -> str:
+    if not review:
+        return f"未生成 BSP 审图结果：{trace.get('title', '')}"
+    lines: list[str] = []
+    lines.append(f"# BSP 工程师 Agent 审图 · {trace.get('title', '')} ({trace.get('interfaceId', '')})")
+    lines.append("> 视角：驱动调试 / bring-up（先供电/时钟/复位 → pinmux → 控制器 → 桥片/PHY → 中断/功能验证）")
+    lines.append("")
+    lines.append(f"**摘要**：{review.get('summary', '')}")
+    st = review.get("stats") or {}
+    lines.append(
+        f"**统计**：关键 {st.get('critical', 0)} · 注意 {st.get('warning', 0)} · 提示 {st.get('info', 0)}"
+        f" · 控制脚 {st.get('gpio', 0)} · 功能脚复用 {st.get('reused', 0)} · 桥片 {st.get('chips', 0)}"
+    )
+    lines.append("")
+    lines.append("## 一、特别注意的 PIN 脚 / 功能")
+    sev_cn = {"critical": "关键", "warning": "注意", "info": "提示"}
+    for i, a in enumerate(review.get("attention", []) or [], 1):
+        tags = "、".join(a.get("tags") or [])
+        lines.append(f"{i}. **[{sev_cn.get(a.get('severity'), a.get('severity'))}] {a.get('title', '')}**" + (f"（{tags}）" if tags else ""))
+        lines.append(f"   - 影响：{a.get('impact', '')}")
+        lines.append(f"   - BSP 动作：{a.get('action', '')}")
+    lines.append("")
+    lines.append("## 二、驱动视角关联关系（SoC 引脚 → 控制/电平转换电路 → 器件引脚）")
+    for r in review.get("relations", []) or []:
+        flags = []
+        if r.get("reuse"):
+            flags.append("功能脚复用")
+        if r.get("activeLow"):
+            flags.append("低有效")
+        flag_txt = f"［{'/'.join(flags)}］" if flags else ""
+        lines.append(f"- `{r.get('from', '')}` --{r.get('via', '')}--> `{r.get('to', '')}` · {r.get('roleLabel', '')}{flag_txt}｜{r.get('meaning', '')}")
+    lines.append("")
+    lines.append("## 三、Bring-up 调试顺序")
+    for s in review.get("bringup", []) or []:
+        lines.append(f"{s.get('order', '')}. **[{s.get('phaseLabel', '')}] {s.get('title', '')}**")
+        lines.append(f"   - 做法：{s.get('detail', '')}")
+        lines.append(f"   - 验证：{s.get('verify', '')}")
+    lines.append("")
+    lines.append("## 四、驱动栈（SoC 控制器 → 桥片/PHY → 接口）")
+    for d in review.get("driverStack", []) or []:
+        badge = f"（{d.get('badge')}）" if d.get("badge") else ""
+        lines.append(f"- **{d.get('layer', '')} · {d.get('name', '')}**{badge}：{d.get('driver', '')}")
+        if d.get("pins"):
+            lines.append(f"  - 关联引脚：{', '.join(str(p) for p in d['pins'][:10])}")
+    lines.append("")
+    lines.append("## 五、驱动自检清单")
+    for c in review.get("checklist", []) or []:
+        lines.append(f"- [ ] [{c.get('phase', '')}] {c.get('text', '')}")
+    return "\n".join(lines)
+
+
 def dispatch_tool_call(engine: NetTraceEngine, name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "open_nettrace":
+        if args.get("agent"):
+            engine.agent_open = str(args.get("agent") or "").strip().lower() in ("bsp", "bsp-engineer", "bsp_engineer", "1", "true")
         if args.get("dsn_path"):
             state = engine.start_analysis(args["dsn_path"], args.get("interface_id"))
         else:
@@ -639,6 +708,16 @@ def dispatch_tool_call(engine: NetTraceEngine, name: str, args: dict[str, Any]) 
         tr = engine.analyzer.get_interface_trace(args["dsn_path"], args["interface_id"])
         return {"content": [{"type": "text", "text": json.dumps(tr, ensure_ascii=False, indent=2)}]}
 
+    if name == "bsp_engineer_review":
+        board = engine.analyzer.load_schematic(args["dsn_path"])
+        tr = engine.analyzer.get_interface_trace(args["dsn_path"], args["interface_id"])
+        engine.current_dsn = board["path"]
+        engine.current_interface_id = tr.get("interfaceId") or args.get("interface_id")
+        engine.agent_open = True
+        review = tr.get("bspReview") or {}
+        text = _bsp_review_markdown(tr, review)
+        return {"content": [{"type": "text", "text": text}]}
+
     return {
         "isError": True,
         "content": [{"type": "text", "text": f"Unknown tool: {name}"}],
@@ -707,7 +786,7 @@ def run_mcp_stdio_loop(engine: NetTraceEngine) -> None:
                 t_name = params.get("name", "")
                 t_args = params.get("arguments") or {}
                 result = None
-                if t_name == "open_nettrace" or t_name.startswith("app_") or t_name in ("analyze_dsn_interfaces", "trace_interface_chain"):
+                if t_name == "open_nettrace" or t_name.startswith("app_") or t_name in ("analyze_dsn_interfaces", "trace_interface_chain", "bsp_engineer_review"):
                     result = proxy_to_http_backend(t_name, t_args, engine.data_dir)
                 if result is None:
                     result = dispatch_tool_call(engine, t_name, t_args)

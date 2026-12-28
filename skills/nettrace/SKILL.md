@@ -1,6 +1,6 @@
 ---
 name: nettrace
-description: 打开并使用 NetTrace 原理图链路透视插件分析 Cadence OrCAD (.DSN)、Altium、KiCad 原理图的对外接口（eDP、MiniDP、USB、串口、网口、Camera、Touch 等），跨页追踪至主控 SoC 的完整信号链路、转换芯片、电源/背光控制、精确 GPIO 编号及 ERC 硬件连接异常诊断。
+description: 打开并使用 NetTrace 原理图链路透视插件分析 Cadence OrCAD (.DSN)、Altium、KiCad 原理图的对外接口（eDP、MiniDP、USB、串口、网口、Camera、Touch 等），跨页追踪至主控 SoC 的完整信号链路、转换芯片、电源/背光控制、精确 GPIO 编号及 ERC 硬件连接异常诊断；内置 BSP 工程师 Agent 角色，按驱动调试视角给出特别注意事项、关联关系与 bring-up 顺序。
 ---
 
 # NetTrace · 原理图链路透视技能
@@ -17,6 +17,12 @@ description: 打开并使用 NetTrace 原理图链路透视插件分析 Cadence 
    - 调用 `analyze_dsn_interfaces` 获取整板所有对外接口清单、跨页范围、GPIO 控制数与 ERC 告警统计。
    - 调用 `trace_interface_chain` 获取特定接口（如 `EDP`、`MINIDP1`、`USB-C2`、`COM1`）从接口座子经过 ESD 保护、耦合电容/共模电感、桥接转换芯片（如 MIPI→eDP `CS5523`、USB Hub `FE8.1`、USB→UART `CP2102N`、PD 芯片 `RT1715`）、负载开关/LDO/升压芯片、MOSFET 电平转换直至主控 SoC 的完整拓扑。
    - 如需进一步底层网表核查，可直接调用本插件自动集成的 `universal-netlist` 连接器工具（`query_component`、`query_xnet_by_pin`、`query_page`、`run_erc`、`render_page`；WorkBuddy 中通常显示为 `mcp__universal-netlist__<工具名>`）。该连接器为本地 stdio 进程，无授权步骤；若提示未连接，请告知用户检查本机 `universal-netlist` 是否已安装。
+   - **BSP 工程师 Agent（驱动调试视角，必做）**：调用 `bsp_engineer_review`（参数 `dsn_path` + `interface_id`）让插件内置的「BSP 工程师 Agent」角色输出审图结论；或在 `open_nettrace` 中传 `agent="bsp"` 直接在 WebUI 打开右侧审图面板。AI 分析原理图时应以该角色的输出为主线回答问题，内容包含：
+     - **特别注意的 PIN 脚 / 功能**（分 `关键 / 注意 / 提示` 三级）：每条含影响与具体 BSP 动作（pinctrl 复用、有效电平、`#` 后缀关断脚注意、regulator-fixed/dts 建模、量测验证方法）。
+     - **驱动视角关联关系**：`SoC 脚 (Ball) --经 转换/电平转换电路--> 器件引脚`，标注角色（芯片使能 / 复位 / 中断 / 模式选择 / 配置总线 / 供电使能等）、是否功能脚复用为 GPIO、是否低有效。
+     - **Bring-up 调试顺序**：供电 → 时钟/复位 → 使能/模式 → pinmux → 控制器 → 桥片/PHY → 中断 → 功能验证，每步附验证命令与验收点。
+     - **驱动栈与自检清单**：SoC 控制器（如 GMAC、eDP/DP TX、UARTn、SPIMn、USB）与中间芯片各自对应的 Linux 驱动、以及可勾选的验收清单。
+     面板内点击「特别注意」卡片会同时高亮画布上对应 lane 与器件；回答时优先引用 Agent 给出的分级结论与动作，不要只罗列网络名。
 
 3. **面向软件工程师的关键输出规范**：
    - 明确列出每个控制信号的 **SoC GPIO 编号、Ball 脚位号、网络名、有效电平极性**（注意区分单级 NMOS 反相与双级 NMOS 同相电平转换）。
