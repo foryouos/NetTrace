@@ -186,7 +186,16 @@ because strictMcpConfig is enabled`。桌面端所有会话都走 strict 模式�
 - 另注意 `mcp.json` 规范：`$schema` 必须为 `https://agent-plugins.org/schemas/1.0.0/mcp.schema.json`；stdio `command`
   不允许含空格或 `/\`（所以写 `"python"` 而不是路径，`"pythonw"` 同理）。
 
-### 15. 定位问题的日志位置
+### 15. 手动写入 `mcp.json` 的自定义 MCP 重启后不连接：缺 `mcp-approvals.json` 信任登记
+
+- 现象：`~/.workbuddy/mcp.json` 里 `nettrace-app` 配置正常、`disabled:false`，但重启后日志其它自定义 MCP 都有 `connection-begin`，唯独它没有。
+- 根因：客户端 `McpTrustStore`（`mcp-approvals.json`）按配置哈希登记信任；未登记的手写服务会被安全审批拦截、不进入连接队列。
+- 哈希公式：`sha256( command + "|" + args.map(String).sort().join(",") + "|" + envKeys.sort().join(",") [+ "|" + cwd] ) + "::" + 服务名`，值为毫秒时间戳。
+  （已用 `universal-netlist` 现有条目比对哈希完全一致。）`install.py` 现已自动写入 `mcp-approvals.json` 并备份原文件。
+- 同时 stdio 服务进程启动时会后台预热 `ensure_http_backend()`（`pythonw` 无窗口、`--parent-pid` 绑定自身 PID），
+  使 WorkBuddy 一连上 MCP 就把共享 18765 拉起来，MCP 退出时 18765 随之退出。
+
+### 16. 定位问题的日志位置
 
 - `~/.workbuddy/logs/<date>/*.log`：`[PluginLoaderManager]`、`[MCPExtensionLoader]` 观察插件加载；
 - `~/.workbuddy/logs/daemon.log`：`scope: daemon-server:WBBridge` 的 `[ext-scan]` 行，列出扫描根

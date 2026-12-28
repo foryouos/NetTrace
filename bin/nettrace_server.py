@@ -973,6 +973,8 @@ def main() -> None:
             threading.Thread(target=_parent_watch_thread, args=(args.parent_pid, engine), daemon=True).start()
         run_http_preview_server(engine, args.http_port, args.preload)
     else:
+        # stdio MCP 随 WorkBuddy 连接启动时，后台预热共享 18765 WebUI（pythonw 无窗口，--parent-pid 绑定本进程）
+        threading.Thread(target=lambda: ensure_http_backend(Path(args.data_dir)), daemon=True).start()
         try:
             run_mcp_stdio_loop(engine)
         finally:
