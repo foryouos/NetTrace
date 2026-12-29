@@ -128,22 +128,127 @@ def pin_sort_key(pin: str) -> tuple[int, int, str]:
     return (2, 999, s)
 
 
-def extract_gpio_tag(pin_name: str, net_name: str = "") -> str | None:
-    """Extract software-engineer friendly GPIO / PWM / I2C / UART identifier."""
-    combined = f"{pin_name} {net_name}"
-    m = re.search(r"\b(GPIO[_\-]?\d+[A-Z0-9_]*)\b", combined, re.IGNORECASE)
-    if m:
-        return m.group(1).upper()
-    m = re.search(r"\b(DISP_PWM\d+|PWM\d+[A-Z0-9_]*)\b", combined, re.IGNORECASE)
-    if m:
-        return m.group(1).upper()
-    for kw in ["DSI_LCM_RST", "LCM_RST", "USB0_DRV_VBUS", "USB1_DRV_VBUS", "USB2_DRV_VBUS", "USB0_VBUS_VALID", "EDP_TX_HPD", "DP_TX_HPD", "CMMPDN0", "CMMRST0", "PWRKEY", "SYSRST_B", "HOMEKEY"]:
-        if kw in pin_name.upper():
-            return pin_name.upper()
-    m = re.search(r"\b(SCL\d+|SDA\d+|UART\d+_[TR]XD|GBE_INTR|GBE_MDC|GBE_MDIO)\b", pin_name, re.IGNORECASE)
-    if m:
-        return m.group(1).upper()
+def _mux_tokens(pin_name: str) -> list[str]:
+    """Split Rockchip pipe-separated pin mux strings into clean non-placeholder tokens."""
+    if not pin_name:
+        return []
+    out: list[str] = []
+    for raw in str(pin_name).split("|"):
+        tok = raw.strip().strip("_- ").upper()
+        if not tok or len(tok) < 2 or re.fullmatch(r"[-_]+", tok):
+            continue
+        out.append(tok)
+    return out
+
+
+def extract_gpio_number(pin_name: str, net_name: str = "") -> str | None:
+    """Return canonical GPIO number such as GPIO2_B0 (strips _D/_U flags and _M0 mux suffixes)."""
+    for text in (pin_name, net_name):
+        for tok in _mux_tokens(text):
+            m = re.match(r"^GPIO(\d+)_([A-D])(\d+)", tok)
+            if m:
+                return f"GPIO{m.group(1)}_{m.group(2)}{m.group(3)}"
+        m2 = re.search(r"(?<![A-Z0-9_])GPIO(\d+)_([A-D])(\d+)(?!\d)", str(text or "").upper())
+        if m2:
+            return f"GPIO{m2.group(1)}_{m2.group(2)}{m2.group(3)}"
     return None
+
+
+def _clean_func_token(tok: str) -> str:
+    t = re.sub(r"_M\d+$", "", tok)
+    return t.rstrip("_") or tok
+
+
+def extract_mux_func(pin_name: str, net_name: str = "") -> str:
+    """Pick a clean peripheral function token (PWM1_CH2 / UART1_TX / I2C0_SCL) matching net context."""
+    toks = [t for t in _mux_tokens(pin_name) if not t.startswith("GPIO")]
+    if not toks:
+        return ""
+    net_u = str(net_name or "").upper()
+
+    def score(t: str) -> int:
+        f = _clean_func_token(t)
+        sc = 0
+        if "HPD" in net_u and "HPD" in f:
+            sc += 12
+        if re.search(r"(PWM|DIM)", net_u) and f.startswith("PWM"):
+            sc += 12
+        if ("SCL" in net_u and "SCL" in f) or ("SDA" in net_u and "SDA" in f):
+            sc += 12
+        um = re.search(r"UART(\d+)", net_u)
+        if um and f.startswith(f"UART{um.group(1)}_"):
+            sc += 12
+        elif "UART" in net_u and f.startswith("UART") and re.search(r"UART\d+_(TX|RX)", f):
+            sc += 8
+        if "I2C" in net_u and f.startswith("I2C"):
+            sc += 10
+        if "SPI" in net_u and (f.startswith("SPI") or f.startswith("SPIM")):
+            sc += 8
+        if re.search(r"SAI|I2S|HP_|AUDIO", net_u) and (f.startswith("SAI") or f.startswith("I2S")):
+            sc += 8
+        if "EDP" in net_u and f.startswith("EDP"):
+            sc += 8
+        if "HDMI" in net_u and f.startswith("HDMI"):
+            sc += 6
+        # Penalize RTSN/CTSN when net clearly wants TX/RX data lane
+        if re.search(r"(TXD|_TX\b|_TX$|_RXD)", net_u) and "TX" in f and "RTS" not in f:
+            sc += 4
+        if re.search(r"(RXD|_RX\b|_RX$|_RXD)", net_u) and "RX" in f and "CTS" not in f:
+            sc += 4
+        return sc
+
+    best = max(toks, key=lambda t: (score(t), -toks.index(t)))
+    return _clean_func_token(best)
+
+
+def extract_gpio_tag(pin_name: str, net_name: str = "") -> str | None:
+    """Return clean GPIOx_Yz (never raw multi-mux pipe strings), falling back to clean mux func."""
+    g = extract_gpio_number(pin_name, net_name)
+    if g:
+        return g
+    f = extract_mux_func(pin_name, net_name)
+    if f and len(f) <= 18:
+        return f
+    toks = _mux_tokens(pin_name)
+    if toks:
+        return _clean_func_token(toks[0])[:18]
+    net_u = str(net_name or "").upper()
+    m = re.search(r"(?<![A-Z0-9])(GPIO\d+|PWM\d+)(?![A-Z0-9])", net_u)
+    return m.group(1) if m else None
+
+
+def gpio_linux_number(gpio_tag: str) -> int | None:
+    """Linux global GPIO number for Rockchip GPIOx_Yz (bank*32 + group*8 + pin)."""
+    m = re.match(r"^GPIO(\d+)_([A-D])(\d+)$", str(gpio_tag or "").upper())
+    if not m:
+        return None
+    return int(m.group(1)) * 32 + (ord(m.group(2)) - ord("A")) * 8 + int(m.group(3))
+
+
+def clean_soc_pin_display(pin_name: str, net_name: str = "", prefer: str = "") -> str:
+    """Short readable SoC pin label (EDP_TX_D0P / UART1_TX / GPIO2_B0) instead of raw --|_|_ mux soup."""
+    pn = str(pin_name or "")
+    if "|" not in pn:
+        return pn[:22]
+    toks = _mux_tokens(pn)
+    g = extract_gpio_number(pn, net_name)
+    pref = (prefer or "").upper()
+    net_u = str(net_name or "").upper()
+    for t in toks:
+        tc = _clean_func_token(t)
+        if pref == "EDP" and tc.startswith("EDP_"):
+            return tc[:22]
+        if pref == "HDMI" and tc.startswith("HDMI_"):
+            return tc[:22]
+    f = extract_mux_func(pn, net_name)
+    # Prefer clean non-GPIO mux function when it is specific (UART1_TX / PWM1_CH2 / I2C4_SDA)
+    if f and re.search(r"(UART\d+_TX|UART\d+_RX|I2C\d+_SC|I2C\d+_SD|PWM\d+_CH|SAI\d+_|SPI\w+_MOSI|SPI\w+_MISO|EDP_TX|HDMI_TX)", f):
+        return f[:22]
+    if g:
+        return g
+    if f:
+        return f[:22]
+    return (toks[0][:22] if toks else pn[:18])
 
 
 class SchematicAnalyzer:
@@ -614,7 +719,7 @@ class SchematicAnalyzer:
             if any(skip_k in u for skip_k in ["SW-JTAG", "TESTPOINT", "BATTERY"]) or ref in {"RTC1"}:
                 continue
             # Skip minor RF U.FL coaxial sockets unless user wants RF; keep primary interfaces prominent and RF at bottom
-            meta = self._describe_single_connector(ref, comp, pagemap)
+            meta = self._describe_single_connector(ref, comp, pagemap, board)
             grouped_Connector_sets.append(meta)
 
         # Pre-compute lightweight ERC count & page info for each discovered interface
@@ -1004,6 +1109,8 @@ class SchematicAnalyzer:
         conn_primary = ant_refs[0]
         conn_pg_info = (pagemap.get("part_pages", {}).get(conn_primary) or [{}])[0]
 
+        self._finalize_lane_metadata(board, iface_meta, lanes, upstream_lanes, gpio_summary)
+
         ant_vals = sorted({(comps[a].get("value") or "") for a in ant_refs if comps.get(a, {}).get("value")})
         ant_word = "NFC 天线线圈" if iface_meta.get("funcKind") == "nfc" else ("双射频天线" if len(ant_refs) > 1 else "射频天线")
         title_right = f"{'/'.join(ant_refs)} · {ant_word}" if len(ant_refs) <= 2 else f"{ant_refs[0]}+{len(ant_refs)-1} · {ant_word}"
@@ -1054,23 +1161,418 @@ class SchematicAnalyzer:
             result["bspReview"] = None
         return result
 
-    def _describe_single_connector(self, ref: str, comp: dict[str, Any], pagemap: dict[str, Any]) -> dict[str, Any]:
+    def _is_uart_transceiver_chip(self, ref: str | None, comps: dict[str, Any]) -> bool:
+        """True only when ref is an actual UART/RS232/RS485 transceiver IC (not display PHY / SoC)."""
+        if not ref or ref not in comps:
+            return False
+        c = comps[ref]
+        v = f"{c.get('value', '')} {c.get('description', '')}".upper()
+        if re.search(r"SP32\d|MAX32\d|MAX23\d|SP23\d|ICL32\d|SP48\d|MAX48\d|SN65HVD|SN75176|CH34[0-9]|CP210|FT23\d|PL230|RS-?232|RS-?485", v):
+            return True
+        pnames = [str(pi.get("name") or "").upper().strip() for pi in c.get("pins", {}).values()]
+        has_drv = sum(1 for p in pnames if re.match(r"^(DIN\d*|T\dIN)$", p)) >= 2
+        has_rec = sum(1 for p in pnames if re.match(r"^ROUT\d*B?$", p)) >= 2
+        return bool(has_drv and has_rec)
+
+    @staticmethod
+    def _serial_partner_pin_name(pname: str) -> str | None:
+        p = re.sub(r"[^A-Z0-9#]", "", str(pname or "").upper()).rstrip("#")
+        for pat, repl in ((r"^DOUT(\d+)$", r"DIN\1"), (r"^DIN(\d+)$", r"DOUT\1"),
+                          (r"^ROUT(\d+)B?$", r"RIN\1"), (r"^RIN(\d+)$", r"ROUT\1"),
+                          (r"^T(\d)IN$", r"T\1OUT"), (r"^R(\d)OUT$", r"R\1IN"),
+                          (r"^T(\d)OUT$", r"T\1IN"), (r"^R(\d)IN$", r"R\1OUT")):
+            m = re.match(pat, p)
+            if m:
+                return re.sub(pat, repl, p)
+        return None
+
+    def _isolate_serial_channels(
+        self, board: dict[str, Any], middle_chips: dict[str, dict[str, Any]],
+        lanes: list[dict[str, Any]], upstream_lanes: list[dict[str, Any]], gpio_summary: list[dict[str, Any]],
+    ) -> None:
+        """For multi-port UART transceivers shared by JCOM2/JCOM3, keep only channels actually wired to this connector."""
+        comps = board["components"]
+        removed_ids: set[str] = set()
+        removed_gpios: set[str] = set()
+
+        for bref, mc in list(middle_chips.items()):
+            if not self._is_uart_transceiver_chip(bref, comps):
+                continue
+            b_pins = comps[bref].get("pins", {})
+            # Entry pins on this bridge reached by THIS interface's connector lanes
+            entry_pns: set[str] = set()
+            for ln in lanes:
+                if ln.get("bridgeRef") != bref:
+                    continue
+                m = re.match(r"Pin\s+(\S+)\s*\(", ln.get("bridgeRightPin") or "")
+                if m:
+                    entry_pns.add(m.group(1))
+            if not entry_pns:
+                continue
+
+            norm_to_pn = {
+                re.sub(r"[^A-Z0-9]", "", str(pi.get("name") or "").upper()): pn
+                for pn, pi in b_pins.items()
+            }
+            allowed_pns = set(entry_pns)
+            for pn in list(entry_pns):
+                pname = b_pins.get(pn, {}).get("name", "")
+                partner = self._serial_partner_pin_name(pname)
+                if partner:
+                    pp = norm_to_pn.get(re.sub(r"[^A-Z0-9]", "", partner))
+                    if pp:
+                        allowed_pns.add(pp)
+
+            ch_re = re.compile(r"^(DIN|DOUT|RIN|ROUT|T\d|R\d)", re.I)
+            kept: list[dict[str, Any]] = []
+            for ln in upstream_lanes:
+                if ln.get("targetBridgeRef") != bref:
+                    kept.append(ln)
+                    continue
+                m = re.match(r"Pin\s+(\S+)\s*\(", ln.get("bridgeLeftPin") or "")
+                pn = m.group(1) if m else ""
+                pname = b_pins.get(pn, {}).get("name", "") if pn else ""
+                if pn and ch_re.match(str(pname).strip()) and pn not in allowed_pns:
+                    removed_ids.add(ln.get("id") or "")
+                    if ln.get("gpioPill") and ln["gpioPill"].get("gpio"):
+                        removed_gpios.add(ln["gpioPill"]["gpio"])
+                    continue
+                kept.append(ln)
+            upstream_lanes[:] = kept
+
+            # Prune stale gpioSummary entries belonging only to removed cross-interface lanes
+            remaining_lane_ids = {x.get("id") for x in upstream_lanes}
+            surviving_gpios = {g.get("gpio") for g in gpio_summary if g.get("laneId") and g["laneId"] not in removed_ids}
+            gpio_summary[:] = [
+                g for g in gpio_summary
+                if not (g.get("laneId") in removed_ids and (not g.get("gpio") or g["gpio"] not in surviving_gpios))
+            ]
+
+    def _lane_signal_brief(
+        self, board: dict[str, Any], iface_meta: dict[str, Any], ln: dict[str, Any]
+    ) -> str:
+        """Derive short functional label from ACTUAL traced endpoints (bridge IC pin role + SoC mux + net)."""
+        comps = board["components"]
+        iface_cat = str(iface_meta.get("category") or "").lower()
+        iface_txt = f"{iface_meta.get('id', '')} {iface_meta.get('name', '')}".upper()
+        is_edp_if = "EDP" in iface_txt
+        is_hdmi_if = "HDMI" in iface_txt and not is_edp_if
+        is_dp_if = ("DP" in iface_txt or "MINIDP" in iface_txt) and not is_edp_if and not is_hdmi_if
+
+        bref = ln.get("targetBridgeRef") or ln.get("bridgeRef")
+        if not bref and ln.get("upstreamBridge"):
+            bref = ln["upstreamBridge"].get("refdes")
+        is_uart_br = self._is_uart_transceiver_chip(bref, comps)
+
+        bp_label = ln.get("bridgeRightPin") if ln.get("bridgeRef") == bref and ln.get("bridgeRightPin") else ln.get("bridgeLeftPin")
+        bp_u = ""
+        bp_name = ""
+        if bp_label:
+            mm = re.search(r"\((.+)\)", str(bp_label))
+            bp_name = (mm.group(1) if mm else str(bp_label)).strip()
+            bp_u = bp_name.upper()
+
+        sp = ln.get("socPin") or {}
+        sp_pn = str(sp.get("pinName") or "")
+        soc_mux = extract_mux_func(sp_pn, str(sp.get("net") or ""))
+
+        sig = str(ln.get("connSignal") or "")
+        nR = str(ln.get("netRight") or "")
+        nL = str(ln.get("netLeft") or "")
+        sp_net = str(sp.get("net") or "")
+        sig_u = sig.upper()
+        nR_u = nR.upper()
+        blob = f"{sig} {nR} {nL} {sp_net} {bp_name} {soc_mux}".upper()
+
+        def volt_brief() -> str | None:
+            if re.search(r"VBUS", blob):
+                return "VBUS供电"
+            mv = re.search(r"(\d+(?:\.\d+)?)\s*V", nR_u + " " + sig_u)
+            if mv:
+                return f"{mv.group(1)}V供电"[:8]
+            return "电源供电"
+
+        if ln.get("category") == "power":
+            return volt_brief() or "电源供电"
+
+        # Wireless-specific (kept consistent with previous labels)
+        if ln.get("subType") == "rf_feed" or ln.get("category") == "rf":
+            if "NFC" in iface_txt:
+                return "NFC射频"
+            if "GPS" in iface_txt:
+                return "GPS射频"
+            return "WiFi射频"
+        if re.search(r"\b1PPS\b|\bPPS\b|PPS_GPS", blob):
+            return "PPS授时"
+        if "GPS_PWR_EN" in blob:
+            return "电源使能"
+        if "LNA_EN" in blob or "ANT_ON" in blob:
+            return "天线LNA"
+        if "WB_PTA" in blob:
+            return "共存仲裁"
+        if "BT_CLK" in blob:
+            return "蓝牙时钟"
+        if "BT_DATA" in blob:
+            return "蓝牙数据"
+
+        # Serial / UART transceiver paths — NEVER triggered by EDP/HDMI display TX lane names
+        serial_ctx = (
+            is_uart_br or ln.get("subType") == "custom_uart"
+            or iface_cat == "uart" or iface_meta.get("serialKind")
+            or bool(re.search(r"UART\d+_(?:TX|RX)(?:$|_)", soc_mux or ""))
+        )
+        if serial_ctx and not (ln.get("category") == "diff" and not is_uart_br and iface_cat != "uart"):
+            if re.search(r"RS485|RS422|_485", blob):
+                return "RS485差分"
+            is_485_ctx = bool(iface_meta.get("serialKind") == "rs485" or (bref and re.search(r"SP48\d|MAX48\d|RS485", str(comps.get(bref, {}).get("value", "")).upper())))
+            if is_485_ctx and re.search(r"RTSN|\bRTS\b", soc_mux + " " + nR_u) and bp_u not in ("TX", "RX", "DI", "DO"):
+                return "方向控制"
+            if is_uart_br or iface_cat == "uart":
+                if re.search(r"CTSN", soc_mux) or re.search(r"(?:^|[_\W])CTS(?:$|[_\W])", sig_u + " " + nR_u):
+                    return "允许发送"
+                if re.search(r"RTSN", soc_mux) or re.search(r"(?:^|[_\W])RTS(?:$|[_\W])", sig_u + " " + nR_u):
+                    return "请求发送"
+            if re.search(r"(?:^|[_\W])DSR(?:$|[_\W])", blob):
+                return "数据就绪"
+            if re.search(r"(?:^|[_\W])DTR(?:$|[_\W])", blob):
+                return "终端就绪"
+            if re.search(r"(?:^|[_\W])DCD(?:$|[_\W])", blob):
+                return "载波检测"
+            # Direction from SoC UART mux (most reliable endpoint evidence)
+            txm = re.search(r"UART\d+_TX", soc_mux)
+            rxm = re.search(r"UART\d+_RX", soc_mux)
+            if txm:
+                return "串口发送"
+            if rxm:
+                return "串口接收"
+            # Downstream connector-facing side or bridge pin: use connector net TXD/RXD or pin role
+            for txt in (sig_u, nR_u):
+                if re.search(r"TXD\d*|(?:^|[_\W])TX(?:$|[_\W])|_TX\d", txt) and "EDP" not in txt and "TMDS" not in txt:
+                    return "串口发送"
+                if re.search(r"RXD\d*|(?:^|[_\W])RX(?:$|[_\W])|_RX\d", txt) and "EDP" not in txt:
+                    return "串口接收"
+            bp_u = str(bp_name or "").upper()
+            if re.match(r"^(DIN|T\dIN)", bp_u):
+                return "串口发送"
+            if re.match(r"^(ROUT|R\dOUT)", bp_u):
+                return "串口接收"
+            return "串口通信"
+
+        # Display / eDP / DP / HDMI labels
+        disp_ctx = iface_cat == "display" or is_edp_if or is_hdmi_if or is_dp_if or re.search(r"EDP_TX|HDMI_TX", sp_pn or "")
+        if disp_ctx:
+            bp_u = str(bp_name or "").upper()
+            disp_src = f"{sig_u} {nR_u} {sp_net.upper()}"
+            pwm_src = f"{sig_u} {nR_u} {bp_u}"
+            # LVDS connector lane labels take precedence over dual-purpose bridge pin aliases (e.g. LDC0P/EDP_HPD)
+            is_lvds_lane = bool(re.search(r"LVDS", sig_u)) or (re.match(r"^A(CLK|[0-3])", sig_u) and "LVDS" in iface_txt)
+            if is_lvds_lane:
+                if re.search(r"DET", sig_u):
+                    return "屏插检测"
+                if re.search(r"(ACLK|CLK)", sig_u):
+                    return "LVDS时钟"
+                lm = re.search(r"^A([0-3])[PM]", sig_u) or re.search(r"LDC([0-3])", bp_u)
+                if lm:
+                    return f"LVDS通道{lm.group(1)}"
+            if "HPD" in sig_u or "HPD" in nR_u or "HPD" in bp_u:
+                return "热插拔检测"
+            if re.search(r"(?:^|[_\W])DET(?:$|[_\W])|LVDS_DET|DET_LVDS", f"{sig_u} {nR_u}") or "HPDET" in bp_u:
+                return "屏插检测"
+            if "AUX" in disp_src or "SBDP" in disp_src or "SBDN" in disp_src or ("AUX" in bp_u and not re.match(r"^(LDC|LL1C)", bp_u)):
+                return "AUX辅助"
+            if "HPD" in soc_mux and ("HPD" in sig_u or "HPD" in nR_u or ln.get("category") != "diff"):
+                return "热插拔检测"
+            if re.search(r"(BL_EN|BLK_EN|BL_ENABLE|BACKLIGHT_EN|BKLT_ON|ENABKL|BKLT_EN)", blob):
+                return "背光使能"
+            if re.search(r"PWM|DIM", pwm_src) and not re.search(r"DET", sig_u):
+                return "背光调光" if re.search(r"(BL|BLK|BKLT|PWMOUT|PWM_IN|背光)", blob) else "PWM控制"
+            ch_m = re.search(r"(?:EDP|HDMI)?_?TX_D?(\d+)", sp_pn.upper()) or re.search(r"(?:TX|LANE)(\d+)", sig_u) or re.search(r"(?:TX|LANE)(\d+)", nR_u)
+            prefix = "eDP" if (is_edp_if or (not is_hdmi_if and ("EDP" in sp_pn.upper() or "EDP" in nR_u))) else ("HDMI" if is_hdmi_if else "DP")
+            if ch_m:
+                return f"{prefix}通道{ch_m.group(1)}"
+            if ln.get("category") == "diff":
+                return f"{prefix}差分" if prefix != "eDP" else "eDP数据"
+            if re.search(r"(BL_PWR|12V.*BLK|BLK.*12V)", blob):
+                return "背光供电"
+            if ln.get("category") == "power" or "VDD_EN" in blob or "EDP_EN" in blob:
+                return "显示供电" if "VDD_EN" not in blob else "屏电使能"
+
+        # General control / bus labels
+        if "BL_EN" in blob or "BLK_EN" in blob or "BACKLIGHT_EN" in blob:
+            return "背光使能"
+        if re.search(r"BL_PWM|BLK_PWM", blob) or ("PWM" in soc_mux and re.search(r"(BL|BLK|背光)", blob)):
+            return "背光调光"
+        if "HPD" in blob:
+            return "热插拔检测"
+        if "AUX" in blob:
+            return "AUX辅助"
+        if re.search(r"(?:^|[_\W])RST(?:$|[_\W])|RESET|RSTB|_RST\b", blob):
+            return "硬件复位"
+        if re.search(r"FORCEOFF|SHDN|PDN", blob):
+            return "关断控制"
+        if "SCL" in soc_mux or "SCL" in nR_u or "SCL" in sig_u:
+            return "配置时钟"
+        if "SDA" in soc_mux or "SDA" in nR_u or "SDA" in sig_u:
+            return "配置数据"
+        if re.search(r"I2C|MDIO|MDC", blob):
+            return "管理总线"
+        if re.search(r"(?:^|[_\W])INT\b|IRQ", blob):
+            return "中断上报"
+        if "SPI" in soc_mux or "SPI" in nR_u:
+            return "SPI总线"
+        if ln.get("regulator") and (ln.get("category") == "ctrl"):
+            return "供电使能"
+        if re.search(r"(?:^|[_\W])(EN|ENABLE)(?:$|[_\W])", blob):
+            return "使能控制"
+        if "WAKE" in blob:
+            return "唤醒控制"
+        if iface_cat == "usb" or "USB" in blob:
+            if "VBUS" in blob:
+                return "USB供电"
+            if re.search(r"(?:USB.*D[PM]|\bDP\b|\bDM\b|USB_DP|USB_DM)", blob):
+                return "USB数据"
+        if re.search(r"I2S|SAI\d|AUDIO|LINEOUT|SPK|MIC", blob):
+            return "音频信号"
+        if re.search(r"MIPI|CSI|CAM", blob) and ln.get("category") == "diff":
+            return "摄像头数据"
+        if ln.get("category") == "diff" or ln.get("polarity"):
+            return "高速差分"
+        if ln.get("category") == "gpio" or str((ln.get("gpioPill") or {}).get("gpio") or "").startswith("GPIO"):
+            return "GPIO控制"
+        if ln.get("category") == "ctrl":
+            return "功能控制"
+        return ""
+
+    def _finalize_lane_metadata(
+        self, board: dict[str, Any], iface_meta: dict[str, Any],
+        lanes: list[dict[str, Any]], upstream_lanes: list[dict[str, Any]], gpio_summary: list[dict[str, Any]],
+    ) -> None:
+        comps = board["components"]
+        # Isolate cross-interface channels on shared UART transceivers before building briefs
+        bset = {ln.get("targetBridgeRef") for ln in upstream_lanes if ln.get("targetBridgeRef")}
+        bset |= {ln.get("bridgeRef") for ln in lanes if ln.get("bridgeRef")}
+        if bset:
+            fake_mc = {b: {} for b in bset}
+            self._isolate_serial_channels(board, fake_mc, lanes, upstream_lanes, gpio_summary)
+
+        for ln in list(lanes) + list(upstream_lanes):
+            bref = ln.get("bridgeRef") or ln.get("targetBridgeRef")
+            is_uart_br = self._is_uart_transceiver_chip(bref, comps)
+            # Serial lines on RS232 transceivers are logic/serial signals, not high-speed PHY diff pairs
+            if is_uart_br and ln.get("category") == "diff" and not re.search(r"RS485|RS422", str(ln.get("connSignal") or "")):
+                ln["category"] = "ctrl"
+                ln["color"] = "purple"
+                if ln.get("subType") == "diff_pair" and ln.get("subType") != "custom_uart":
+                    ln["subType"] = "signal"
+
+            sp = ln.get("socPin")
+            if sp and sp.get("pinName"):
+                gnum_tag = extract_gpio_number(sp["pinName"], sp.get("net", "")) or ""
+                csig_up = str(ln.get("connSignal", "")).upper()
+                pref = "EDP" if ("EDP" in csig_up and (ln.get("category") == "diff" or "AUX" in csig_up)) else ""
+                sp["displayName"] = clean_soc_pin_display(sp["pinName"], sp.get("net", ""), pref)
+                sp["muxFunc"] = extract_mux_func(sp["pinName"], sp.get("net", ""))
+                if gnum_tag:
+                    sp["gpioNum"] = gpio_linux_number(gnum_tag)
+
+            gp = ln.get("gpioPill")
+            if gp and sp and sp.get("pinName"):
+                clean_g = extract_gpio_number(sp["pinName"], sp.get("net", "")) or gp.get("gpio")
+                if clean_g and len(str(clean_g)) <= 20:
+                    gp["gpio"] = clean_g
+                    gp["gpioNum"] = gpio_linux_number(clean_g) if str(clean_g).startswith("GPIO") else None
+                    gp["label"] = f"{clean_g} ({sp['ball']}) · {gp.get('net', '')}"
+
+            # LVDS physical lane pairs are differential signals (not generic control lines)
+            if ln.get("bridgeRef") and ln.get("category") == "ctrl":
+                csig = str(ln.get("connSignal") or "").upper()
+                bp_txt = str(ln.get("bridgeRightPin") or "").upper()
+                if ("LVDS" in str(iface_meta.get("id", "")).upper() and re.match(r"^A(CLK|[0-3])[PM]_", csig)) or re.search(r"\((LDC\d[PN]|ACLK|LL\d[CNP]+)", bp_txt):
+                    if not re.search(r"(DET|PWM|BKLT|BL_EN|HPD|BK)", csig):
+                        ln["category"] = "diff"
+                        ln["color"] = "blue"
+
+            ln["signalBrief"] = self._lane_signal_brief(board, iface_meta, ln)
+
+        # Normalize and enrich bottom-left GPIO summary cards
+        cleaned_gs: list[dict[str, Any]] = []
+        seen_g_keys: set[tuple[str, str, str]] = set()
+        for g in gpio_summary:
+            gcopy = dict(g)
+            raw_g = str(gcopy.get("gpio") or "")
+            gnum_tag = extract_gpio_number(raw_g, str(gcopy.get("net") or ""))
+            if gnum_tag:
+                gcopy["gpio"] = gnum_tag
+            elif len(raw_g) > 20 or "|" in raw_g:
+                f = extract_mux_func(raw_g, str(gcopy.get("net") or ""))
+                gcopy["gpio"] = f[:18] if f else (raw_g[:18] or "CTRL")
+            g["gpio"] = gcopy["gpio"]
+            if str(gcopy["gpio"]).startswith("GPIO"):
+                gcopy["gpioNum"] = gpio_linux_number(gcopy["gpio"])
+                g["gpioNum"] = gcopy["gpioNum"]
+            # Keep laneId resolvable after isolation pruning; skip orphan laneIds that no longer exist
+            lid = gcopy.get("laneId")
+            valid_ids = {x.get("id") for x in lanes} | {x.get("id") for x in upstream_lanes}
+            if lid and lid not in valid_ids:
+                continue
+            k = (str(gcopy.get("gpio")), str(gcopy.get("ball")), str(gcopy.get("net")))
+            if k in seen_g_keys:
+                continue
+            seen_g_keys.add(k)
+            cleaned_gs.append(gcopy)
+        gpio_summary[:] = cleaned_gs
+
+    def _describe_single_connector(self, ref: str, comp: dict[str, Any], pagemap: dict[str, Any], board: dict[str, Any] | None = None) -> dict[str, Any]:
         val = comp.get("value", "")
         desc = comp.get("description", "")
         pg = self._page_of(ref, pagemap)
         npins = len(comp.get("pins", {}))
         u = f"{ref} {val} {desc} {pg}".upper()
 
-        if "EDP" in ref.upper() or "EDP" in pg.upper():
+        if "EDP" in ref.upper() or ("EDP" in pg.upper() and npins >= 20):
             return {"id": ref, "refs": [ref], "category": "display", "icon": "display", "name": "eDP 显示接口", "badgeSub": f"{ref} · 30-Pin FPC ({val})", "priority": 100}
         if "MINIDP" in u or "MDP" in val.upper():
             return {"id": ref, "refs": [ref], "category": "display", "icon": "minidp", "name": "MiniDP 显示接口", "badgeSub": f"{ref} · 20-Pin mDP", "priority": 96}
-        if "HDMI" in u:
+        if "HDMI" in ref.upper() or "HDMI" in val.upper() or ("HDMI" in pg.upper() and npins >= 15):
             return {"id": ref, "refs": [ref], "category": "display", "icon": "display", "name": f"HDMI 显示接口 ({ref})", "badgeSub": f"{ref} · {npins}-Pin", "priority": 95}
+        if npins <= 4:
+            pin_nets_h = " ".join(str(pi.get("net") or "") for pi in comp.get("pins", {}).values()).upper()
+            if re.search(r"(CSCL|CSDA|I2C.*SCL|SCL.*I2C|_SCL\b|_SDA\b)", pin_nets_h):
+                return {"id": ref, "refs": [ref], "category": "other", "icon": "conn", "name": f"I2C/DDC 调试接口 ({ref})", "badgeSub": f"{ref} · {npins}-Pin ({val})", "priority": 30}
         if "USB-C" in u or "TYPE_C" in u or "TYPE-C" in u:
             return {"id": ref, "refs": [ref], "category": "usb", "icon": "usbc", "name": "USB Type-C / DP 接口", "badgeSub": f"{ref} · Full-Featured Type-C", "priority": 93}
         if "USB" in ref.upper() or "USB PORT" in pg.upper():
             return {"id": ref, "refs": [ref], "category": "usb", "icon": "usb", "name": f"USB 2.0 接口 ({ref})", "badgeSub": f"{ref} · 双层 Type-A ({val})", "priority": 89}
+        if board and ("COM" in ref.upper() or "UART" in u):
+            nets_d = board.get("nets", {})
+            comps_d = board.get("components", {})
+            roles_d = board.get("roles", {})
+            pin_nets = [
+                str(pi.get("net") or "") for pi in comp.get("pins", {}).values()
+                if pi.get("net") and pi.get("net") != "NC" and not is_ground_net(str(pi.get("net")))
+            ]
+            net_blob = " ".join(pin_nets).upper()
+            trans_kinds: set[str] = set()
+            for r_n in pin_nets:
+                for nb_r in nets_d.get(r_n, {}):
+                    if roles_d.get(nb_r) == "bridge_ic":
+                        if re.search(r"SP485|MAX48|RS485|SN65HVD", f"{comps_d[nb_r].get('value', '')} {comps_d[nb_r].get('description', '')}", re.IGNORECASE):
+                            trans_kinds.add("rs485")
+                        elif self._is_uart_transceiver_chip(nb_r, comps_d):
+                            trans_kinds.add("rs232")
+            has_485 = "RS485" in net_blob or "RS422" in net_blob or ("rs485" in trans_kinds and "rs232" not in trans_kinds)
+            has_232 = "RS232" in net_blob or "rs232" in trans_kinds
+            if has_485 or has_232:
+                kind_txt = "RS485" if has_485 and not has_232 else "RS232"
+                return {
+                    "id": ref, "refs": [ref], "category": "uart", "icon": "uart",
+                    "name": f"{kind_txt} 串口接口 ({ref})",
+                    "badgeSub": f"{ref} · {val} · {kind_txt}",
+                    "priority": 88 if kind_txt == "RS232" else 87,
+                    "serialKind": "rs485" if kind_txt == "RS485" else "rs232",
+                }
+        if "LVDS" in ref.upper() and "EDP" not in u and "MINIDP" not in u:
+            return {"id": ref, "refs": [ref], "category": "display", "icon": "display", "name": f"LVDS 显示接口 ({ref})", "badgeSub": f"{ref} · {npins}-Pin ({val})", "priority": 89}
         if ref.upper().startswith("COM") or ("RJ45" in val.upper() and "COM" in pg.upper()):
             return {"id": ref, "refs": [ref], "category": "uart", "icon": "uart", "name": f"RS232 串口 ({ref})", "badgeSub": f"{ref} · RJ45 串口座", "priority": 86}
         if ref.upper() == "MSR":
@@ -1302,6 +1804,9 @@ class SchematicAnalyzer:
                 visited_pages.add(soc_pc)
 
         sorted_pages = sorted(visited_pages, key=lambda x: (int(x[1:]) if x[1:].isdigit() else 99, x))
+
+        # Step 2.8: 按真实连接落点生成标签简述、规范 GPIO 编号并隔离共享串口收发芯片通道
+        self._finalize_lane_metadata(board, iface_meta, lanes, upstream_lanes, gpio_summary)
 
         # Build clean SoC & Connector summary blocks
         soc_comp = comps.get(soc_ref, {}) if soc_ref else {}
@@ -1767,7 +2272,7 @@ class SchematicAnalyzer:
                     ball = nets[cur_net][host_ref][0]
                     pinfo = comps[host_ref]["pins"].get(ball, {})
                     pname = pinfo.get("name", ball)
-                    gpio_tag = extract_gpio_tag(pname, cur_net) or pname
+                    gpio_tag = extract_gpio_tag(pname, cur_net) or str(ball)
                     shifter = None
                     if mosfets:
                         stages = len(mosfets)
@@ -1810,6 +2315,23 @@ class SchematicAnalyzer:
                             visited.add(onet)
                             visited_pages.add(self._page_code_of(ref, pagemap))
                             queue.append((onet, passives + [{"refdes": ref, "kind": r_role, "value": val_str}], mosfets))
+
+                elif r_role == "bridge_ic" and len(c_pins) <= 8 and not is_global_power_rail(cur_net, net_deg):
+                    # Single-gate logic buffer / isolator hop (e.g. SN74AHCT1G125: input A -> output Y)
+                    # Only traverse when entering on an input pin (A / IN / DIN), never on OE/VCC/EN.
+                    val_b = str(comps[ref].get("value") or "").upper()
+                    pname_here = [str(c_pins.get(p, {}).get("name", "")).upper() for p in pins if p in c_pins]
+                    is_in_pin = any(re.match(r"^(A|IN|DIN|DI1?)$", x) for x in pname_here)
+                    if is_in_pin and (re.search(r"(74.*1G|74LVC|SN74|AHCT|HC1G|EL357|TCMT|LTV|ISOLAT|CA-IS)", val_b) or (len(c_pins) <= 6 and any(str(pi.get("name", "")).upper() == "Y" for pi in c_pins.values()) and re.search(r"1G\d|74", val_b))):
+                        for op, oi in c_pins.items():
+                            oname = str(oi.get("name") or "").upper().strip()
+                            onet = oi.get("net") or ""
+                            if oname in ("Y", "Y#", "OUT", "DOUT", "OUT1") and onet and onet not in visited and onet != "NC" and not is_ground_net(onet):
+                                deg_b = sum(len(v) for v in nets.get(onet, {}).values())
+                                if deg_b <= 25 and not is_global_power_rail(onet, deg_b):
+                                    visited.add(onet)
+                                    visited_pages.add(self._page_code_of(ref, pagemap))
+                                    queue.append((onet, passives + [{"refdes": ref, "kind": "buffer", "value": comps[ref].get("value", "")}], mosfets))
 
                 elif r_role == "mosfet" and len(c_pins) in {3, 5, 6}:
                     # Support BOTH:
@@ -1875,7 +2397,7 @@ class SchematicAnalyzer:
 
         # First try MOSFET/GPIO control path (e.g. BL_ENABLE, BL_PWM_DIM, CONFIG2, HPD, CASH BOX_CTLOUT, DEBUG_UART)
         u_sig = f"{net} {sig_label}".upper()
-        is_bl_sig = any(k in u_sig for k in ["BL_EN", "BLKEN", "BL_PWM", "PWM_DIM", "BKLT"])
+        is_bl_sig = any(k in u_sig for k in ["BL_EN", "BLK_EN", "BL_ENABLE", "BLK_EN", "BLKEN", "BLEN", "BL_PWM", "BLK_PWM", "PWM_DIM", "BKLT_ON", "BACKLIGHT_EN", "BL_PWR"])
         is_hpd_sig = "HPD" in u_sig or "CONFIG" in u_sig or "SENSE" in u_sig or "SENSOR" in u_sig
 
         # Traverse series AC-coupling caps, series resistors, beads, common-mode chokes and discrete MOSFET
@@ -2019,7 +2541,11 @@ class SchematicAnalyzer:
 
         # Classify lane category & color + build GPIO/PWM pill if terminated at SoC GPIO/PWM/UART/I2C!
         pol = signal_polarity(net) or signal_polarity(end_net)
-        category = "diff" if pol or any(k in u_sig for k in ["TX", "RX", "AUX", "DATA", "CSI", "DSI", "MDI", "CLK", "MCLK"]) else "ctrl"
+        is_uart_br = bool(hit_bridge and self._is_uart_transceiver_chip(hit_bridge["refdes"], comps))
+        if is_uart_br and not re.search(r"(RS485|RS422|485RTX|_RT[+-])", u_sig):
+            category = "ctrl"
+        else:
+            category = "diff" if pol or any(k in u_sig for k in ["AUX", "MIPI_CSI", "MIPI_DSI", "CSI", "DSI", "MDI", "RGMII"]) or re.search(r"(?:^|[_\W])(?:TX\d[PN]?|RX\d[PN]?|TXD\d?|RXD\d?|D\d[PN])(?:$|[_\W])", u_sig) else "ctrl"
         color = "blue" if category == "diff" else "purple"
 
         # Custom protocol multiplexing on a standard interface pin
@@ -2032,7 +2558,9 @@ class SchematicAnalyzer:
         sig_up = str(sig_label or "").upper()
         std_pin = bool(re.search(r"LANE\d|DP\d|AUX|TMDS|MIPI|USB|HS[+-]?\d", sig_up))
         is_custom_uart = bool(
-            hit_bridge and std_pin and re.search(r"(RS232|RS485|UART\d|SP324[3]|MAX32|CH34[23]|CP210)", u_full)
+            hit_bridge and std_pin
+            and self._is_uart_transceiver_chip(hit_bridge["refdes"], comps)
+            and re.search(r"(RS232|RS485|UART\d|SP324|MAX32|CH34[23]|CP210)", u_full)
         )
         custom_function = None
         if is_custom_uart:
@@ -2058,15 +2586,24 @@ class SchematicAnalyzer:
 
         if hit_soc:
             gpio_tag = extract_gpio_tag(hit_soc["pinName"], hit_soc["net"])
-            if gpio_tag and (not pol or "UART" in gpio_tag or "SCL" in gpio_tag or "SDA" in gpio_tag):
-                if "GPIO" in gpio_tag or "PWM" in gpio_tag or "RST" in gpio_tag or "DRV_VBUS" in gpio_tag:
-                    if not is_hpd_sig:
-                        category = "gpio"
-                        color = "amber" if "PWM" in gpio_tag else "green"
-                role_txt = "背光调光 (PWM)" if "PWM" in (gpio_tag + u_sig) else (
-                    "背光使能 (BL_EN)" if is_bl_sig else (
-                        "热插拔/状态检测" if is_hpd_sig else "GPIO / 接口控制"
-                    )
+            mux_func = extract_mux_func(hit_soc["pinName"], hit_soc["net"])
+            sig_net_u = f"{sig_label} {net}".upper()
+            is_pwm_dim = bool(re.search(r"(BL_PWM|BLK_PWM|PWM.*DIM|BL.*PWM|PWM_DIM|DISP_PWM|_PWM\b)", sig_net_u)) and not bool(re.search(r"(BL_EN|BLK_EN|BL_ENABLE|BLK_EN\b)", sig_net_u))
+            if gpio_tag and (not pol or "UART" in mux_func or "SCL" in mux_func or "SDA" in mux_func):
+                if not is_custom_uart and not is_hpd_sig and (is_bl_sig or "PWM" in mux_func or "GPIO" in mux_func or "EN" in u_sig or "SCL" in mux_func or "SDA" in mux_func or "UART" in mux_func):
+                    if not pol or is_bl_sig:
+                        category = "gpio" if not re.search(r"(SCL|SDA|I2C)", u_sig) else "ctrl"
+                        color = "amber" if (is_pwm_dim or "PWM" in mux_func and "BL_EN" not in u_sig and "BL_ENABLE" not in u_sig) else "green"
+                        if re.search(r"(BL_EN|BLK_EN|BL_ENABLE|HPD)", u_sig):
+                            color = "green"
+                role_txt = (
+                    "背光调光 (PWM)" if is_pwm_dim else
+                    ("背光使能 (BL_EN)" if is_bl_sig else
+                     ("热插拔/状态检测" if is_hpd_sig else
+                      ("I2C 配置时钟" if "SCL" in u_sig or "SCL" in mux_func else
+                       ("I2C 配置数据" if "SDA" in u_sig or "SDA" in mux_func else
+                        ("串口通信" if "UART" in mux_func or "UART" in u_sig else
+                         ("接口硬件复位" if "RST" in u_sig else "GPIO / 接口控制"))))))
                 )
                 gpio_pill = {
                     "gpio": gpio_tag,
@@ -2075,7 +2612,7 @@ class SchematicAnalyzer:
                     "label": f"{gpio_tag} ({hit_soc['ball']}) · {hit_soc['net']}",
                     "sublabel": role_txt,
                 }
-                if gpio_tag not in seen_gpios and ("GPIO" in gpio_tag or "PWM" in gpio_tag or "RST" in gpio_tag or "HPD" in gpio_tag or "UART" in gpio_tag or "SCL" in gpio_tag or "SDA" in gpio_tag):
+                if gpio_tag not in seen_gpios and not is_custom_uart and (gpio_tag.startswith("GPIO") or "PWM" in mux_func or "RST" in u_sig or "HPD" in u_sig or "UART" in mux_func or "SCL" in mux_func or "SDA" in mux_func or "EN" in u_sig):
                     seen_gpios.add(gpio_tag)
                     gpio_summary.append({
                         "gpio": gpio_tag,
@@ -2628,10 +3165,23 @@ class SchematicAnalyzer:
                                 visited.add(onet)
                                 queue.append((onet, passives + [{"refdes": r, "kind": "cm_choke", "value": comps[r].get("value", "")}]))
 
+            shifter_b = None
+            # UART/RS485 transceiver data lines may pass through single-gate buffers/isolators (e.g. 74AHCT1G125 A->Y)
+            # before reaching SoC; do not let sibling bridge suppression hide those receive/direction channels.
+            if (not hit_soc or blocked_by_sibling or hit_up_bridge) and self._is_uart_transceiver_chip(bref, comps):
+                ctrl_tr_b = self._trace_control_to_soc(net, {bref} | set(conn_refs), board, visited_pages)
+                if ctrl_tr_b and ctrl_tr_b.get("socPin"):
+                    hit_soc = ctrl_tr_b["socPin"]
+                    hit_passives = ctrl_tr_b.get("passives", [])
+                    shifter_b = ctrl_tr_b.get("shifter")
+                    hit_up_bridge = None
+                    blocked_by_sibling = False
+                elif blocked_by_sibling:
+                    continue
             if blocked_by_sibling:
                 continue
 
-            shifter = None
+            shifter = shifter_b
             if not hit_soc and not hit_up_bridge:
                 ctrl_tr = self._trace_control_to_soc(net, {bref} | set(conn_refs), board, visited_pages)
                 if ctrl_tr:
@@ -2646,20 +3196,23 @@ class SchematicAnalyzer:
             lane_id = f"up_{bref}_{len(up_lanes)+1}"
             pol = signal_polarity(net) or (signal_polarity(hit_soc["net"]) if hit_soc else None)
             u_sig = f"{pname} {net}".upper()
-            cat = "diff" if pol or any(k in u_sig for k in ["DSI", "CSI", "RXD", "TXD", "RGMII", "GBE_TX", "GBE_RX", "DP", "DM"]) else "ctrl"
+            is_uart_b = self._is_uart_transceiver_chip(bref, comps)
+            cat = ("ctrl" if is_uart_b else ("diff" if pol or any(k in u_sig for k in ["DSI", "CSI", "RGMII", "GBE_TX", "GBE_RX"]) or re.search(r"(?:^|[_\W])(?:DP\d|DM\d|TX\d[PN]?|RX\d[PN]?)(?:$|[_\W])", u_sig) else "ctrl"))
             col = "blue" if cat == "diff" else "purple"
 
             gpio_pill = None
             if hit_soc:
                 gpio_tag = extract_gpio_tag(hit_soc["pinName"], hit_soc["net"])
-                if gpio_tag and not pol:
-                    if any(k in gpio_tag for k in ["GPIO", "RST", "CMMPDN", "DRV_VBUS"]):
-                        cat = "gpio" if "INT" not in u_sig and "IRQ" not in u_sig else "ctrl"
+                mux_f = extract_mux_func(hit_soc["pinName"], hit_soc["net"])
+                if gpio_tag and (not pol or is_uart_b):
+                    if not is_uart_b and (gpio_tag.startswith("GPIO") or "PWM" in mux_f):
+                        cat = "ctrl" if ("INT" in u_sig or "IRQ" in u_sig or "SCL" in mux_f or "SDA" in mux_f) else "gpio"
                         col = "green" if cat == "gpio" else "purple"
                     role_txt = (
-                        "桥片中断/HPD上报" if ("INT" in u_sig or "IRQ" in u_sig) else
-                        ("桥片硬件复位 (RST)" if "RST" in (u_sig + gpio_tag) else
-                         ("I2C 配置总线" if ("SCL" in gpio_tag or "SDA" in gpio_tag) else f"{bref} 控制引脚"))
+                        "串口数据" if (is_uart_b or "UART" in mux_f) else
+                        ("桥片中断/HPD上报" if ("INT" in u_sig or "IRQ" in u_sig) else
+                         ("桥片硬件复位 (RST)" if "RST" in u_sig else
+                          ("I2C 配置总线" if ("SCL" in mux_f or "SDA" in mux_f or "SCL" in u_sig or "SDA" in u_sig) else f"{bref} 控制引脚")))
                     )
                     gpio_pill = {
                         "gpio": gpio_tag,
@@ -2668,7 +3221,7 @@ class SchematicAnalyzer:
                         "label": f"{gpio_tag} ({hit_soc['ball']}) · {hit_soc['net']}",
                         "sublabel": role_txt,
                     }
-                    if gpio_tag not in seen_gpios:
+                    if gpio_tag not in seen_gpios and (not is_uart_b or gpio_tag.startswith("GPIO")):
                         seen_gpios.add(gpio_tag)
                         gpio_summary.append({
                             "gpio": gpio_tag,
