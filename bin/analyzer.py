@@ -1591,6 +1591,33 @@ class SchematicAnalyzer:
         category = "diff" if pol or any(k in u_sig for k in ["TX", "RX", "AUX", "DATA", "CSI", "DSI", "MDI", "CLK", "MCLK"]) else "ctrl"
         color = "blue" if category == "diff" else "purple"
 
+        # Custom protocol multiplexing on a standard interface pin
+        # (e.g. MiniDP LANE3_P/N carrying RS232_TX3/RX3 via U26 SP3243EEY-L)
+        bridge_hint = ""
+        if hit_bridge:
+            b_ref = hit_bridge["refdes"]
+            bridge_hint = f"{b_ref} {hit_bridge['pinName']} {comps.get(b_ref, {}).get('value', '')}"
+        u_full = f"{u_sig} {bridge_hint}".upper()
+        sig_up = str(sig_label or "").upper()
+        std_pin = bool(re.search(r"LANE\d|DP\d|AUX|TMDS|MIPI|USB|HS[+-]?\d", sig_up))
+        is_custom_uart = bool(
+            hit_bridge and std_pin and re.search(r"(RS232|RS485|UART\d|SP324[3]|MAX32|CH34[23]|CP210)", u_full)
+        )
+        custom_function = None
+        if is_custom_uart:
+            category = "ctrl"
+            color = "purple"
+            custom_function = "定制串口 (RS232/UART)"
+            add_erc(
+                "connector.custom_uart_mux",
+                "info",
+                f"接口定制串口复用：{pin_label} ({sig_label}) → {hit_bridge['refdes']}.{hit_bridge['pin']} ({hit_bridge['pinName']})",
+                f"标准接口引脚 {sig_label} 实际网络 {net} 经 {hit_bridge['refdes']} 接入 RS232/UART，BSP 需按串口通道配置并避免与显示 PHY 冲突",
+                target_ref=hit_bridge["refdes"],
+                target_net=net,
+                lane_id=lane_id,
+            )
+
         if is_bl_sig:
             category = "gpio"
             color = "amber" if "PWM" in u_sig else "green"
@@ -1633,7 +1660,8 @@ class SchematicAnalyzer:
         return {
             "id": lane_id,
             "category": category,
-            "subType": "diff_pair" if pol else "signal",
+            "subType": "custom_uart" if is_custom_uart else ("diff_pair" if pol else "signal"),
+            "customFunction": custom_function,
             "polarity": pol,
             "color": color,
             "connPinLabel": pin_label,
