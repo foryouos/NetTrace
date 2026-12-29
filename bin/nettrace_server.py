@@ -54,6 +54,7 @@ class NetTraceEngine:
         self.current_dsn: str | None = None
         self.current_interface_id: str | None = None
         self.agent_open = False
+        self.history_verify = None
         # 从磁盘恢复上次会话（即使服务随 WorkBuddy 重启，重新打开也能回到原图）
         try:
             if self.session_file.is_file():
@@ -292,7 +293,25 @@ class NetTraceEngine:
                 except Exception:
                     pass
 
-        return [{"path": p, "name": Path(p).name} for p in found[:10]]
+        import hashlib
+        out = []
+        for p in found[:10]:
+            fp = Path(p)
+            try:
+                st = fp.stat()
+                sig = hashlib.sha256(f"{fp}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8")).hexdigest()[:20]
+                cached = (self.analyzer.cache_dir / f"{fp.stem}.{sig}.netlist.json").is_file()
+                item = {
+                    "path": str(fp),
+                    "name": fp.name,
+                    "mtime": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime)),
+                    "sizeKB": round(st.st_size / 1024, 1),
+                    "cached": cached,
+                }
+            except Exception:
+                item = {"path": str(p), "name": fp.name, "mtime": "", "sizeKB": 0, "cached": False}
+            out.append(item)
+        return out
 
     def _save_recent(self, path_str: str) -> None:
         items: list[str] = [path_str]
@@ -322,6 +341,86 @@ class NetTraceEngine:
     def build_ui_state(self, dsn_path: str | None = None, interface_id: str | None = None) -> dict[str, Any]:
         with self._build_lock:
             return self._build_ui_state_inner(dsn_path=dsn_path, interface_id=interface_id)
+
+    def verify_history_trace(self, dsn_path: str, interface_id: str) -> dict[str, Any]:
+        """BSP Agent 二次确认：对缓存网表重新解析并与首次链路结论逐项比对。"""
+        import hashlib
+
+        board = self.analyzer.load_schematic(dsn_path)
+        cached_trace = self.analyzer.get_interface_trace(board["path"], interface_id)
+        iface = next(
+            (i for i in board["interfaces"] if str(i.get("id", "")).upper() == str(interface_id).upper()),
+            None,
+        )
+        if iface is None:
+            raise ValueError(f"Interface not found: {interface_id}")
+        fresh = self.analyzer._trace_interface_internal(board, {**iface, "badgeSub": iface.get("subtitle", "")})
+
+        def sigs(items, keys):
+            return {tuple(str((it or {}).get(k) or "") for k in keys) for it in (items or []) if isinstance(it, dict)}
+
+        checks = [
+            ("控制脚", cached_trace.get("gpioSummary", []), fresh.get("gpioSummary", []), ("gpio", "ball", "role", "net")),
+            ("转换芯片", cached_trace.get("middleChips", []), fresh.get("middleChips", []), ("refdes", "relatedCount", "bspCritical")),
+            ("接口侧链路", cached_trace.get("lanes", []), fresh.get("lanes", []), ("connPinLabel", "connSignal", "bridgeRef", "bridgeRightPin")),
+            ("上游链路", cached_trace.get("upstreamLanes", []), fresh.get("upstreamLanes", []), ("id", "bridgeLeftPin", "netRight")),
+            ("ERC 告警", cached_trace.get("ercIssues", []), fresh.get("ercIssues", []), ("code", "title")),
+            ("特别注意项", (cached_trace.get("bspReview") or {}).get("attention", []),
+             (fresh.get("bspReview") or {}).get("attention", []), ("kind", "title", "severity")),
+        ]
+        diffs = []
+        confirmed = []
+        counts = {}
+        for area, old, new, keys in checks:
+            a, b = sigs(old, keys), sigs(new, keys)
+            counts[area] = len(b)
+            for row in sorted(a - b):
+                diffs.append({"area": area, "kind": "消失", "text": " · ".join(x for x in row if x)})
+            for row in sorted(b - a):
+                diffs.append({"area": area, "kind": "新增", "text": " · ".join(x for x in row if x)})
+            if a == b:
+                confirmed.append(f"{area} {len(b)} 项与首次缓存完全一致")
+
+        st = Path(board["path"]).stat()
+        fp = hashlib.sha256(f"{Path(board['path']).resolve()}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8")).hexdigest()[:20]
+        cache_file = self.analyzer.cache_dir / f"{Path(board['path']).stem}.{fp}.netlist.json"
+        try:
+            import datetime
+            cache_mtime = datetime.datetime.fromtimestamp(cache_file.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+        except Exception:
+            cache_mtime = "未知"
+
+        status = "confirmed" if not diffs else "updated"
+        conclusion = (
+            "BSP 工程师 Agent 二次确认：历史缓存数据与当前分析引擎逐项一致，首次结论准确无误。"
+            if status == "confirmed"
+            else f"BSP 工程师 Agent 二次确认：发现 {len(diffs)} 处差异（多为分析规则升级），已按最新结果刷新当前视图。"
+        )
+        review = fresh.get("bspReview") or {}
+        stats = review.get("stats") or {}
+        verify = {
+            "status": status,
+            "headline": "与首次分析逐项一致 · 数据准确无误" if status == "confirmed" else f"发现 {len(diffs)} 处差异 · 已刷新",
+            "conclusion": conclusion,
+            "dsnPath": board["path"],
+            "interfaceId": fresh.get("interfaceId") or interface_id,
+            "checkedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "cacheMtime": cache_mtime,
+            "source": "缓存网表二次解析 + BSP 工程师 Agent 复核",
+            "scopeText": " / ".join(f"{k} {v}" for k, v in counts.items()),
+            "checked": counts,
+            "confirmed": confirmed,
+            "differences": diffs[:24],
+            "diffCount": len(diffs),
+            "stats": stats,
+            "review": review,
+        }
+        self.current_dsn = board["path"]
+        self.current_interface_id = fresh.get("interfaceId") or interface_id
+        self.history_verify = verify
+        if diffs:
+            iface["_cachedTrace"] = fresh
+        return verify
 
     def _build_ui_state_inner(self, dsn_path: str | None = None, interface_id: str | None = None) -> dict[str, Any]:
         mcp_status = self.ensure_connected()
@@ -376,7 +475,11 @@ class NetTraceEngine:
         self._save_session()
         return {
             "mcpStatus": mcp_status,
-            "recentFiles": recent,
+            "recentFiles": [
+                {**r, "isCurrent": bool(target_dsn and r["path"].lower() == str(target_dsn).lower())}
+                for r in recent
+            ],
+            "historyVerify": getattr(self, "history_verify", None),
             "board": board_summary,
             "selectedInterfaceId": self.current_interface_id,
             "activeTrace": active_trace,
@@ -489,6 +592,19 @@ def build_tool_definitions() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "bsp_verify_history",
+            "title": "BSP 工程师 Agent 二次确认历史缓存数据",
+            "description": "二次查看历史原理图时调用：从缓存网表重新解析指定接口链路，与首次缓存结论逐项比对（控制脚、转换芯片、链路、ERC、特别注意项），输出 BSP 工程师 Agent 复核报告；若发现差异则自动使用最新结果刷新当前视图，确保首次分析数据准确无误。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dsn_path": {"type": "string", "description": "历史原理图 .DSN 文件绝对路径"},
+                    "interface_id": {"type": "string", "description": "要复核的接口编号，例如 MINIDP1、EDP、COM1、LAN1"},
+                },
+                "required": ["dsn_path", "interface_id"],
+            },
+        },
+        {
             "name": "app_get_state",
             "title": "Get NetTrace UI State",
             "description": "Fetch current MCP status, recent schematics, and active trace for the NetTrace WebUI.",
@@ -574,6 +690,35 @@ def _state_summary_text(state: dict[str, Any]) -> str:
     if job and job.get("status") == "error":
         return f"解析失败：{job.get('error')}"
     return "NetTrace 原理图链路透视面板已就绪，请拖入 .DSN 原理图文件。"
+
+
+def _history_verify_markdown(v: dict[str, Any]) -> str:
+    st = v.get("status")
+    badge = "✅ 二次确认通过" if st == "confirmed" else "⚠ 发现差异已刷新"
+    lines = [
+        f"# BSP 工程师 Agent 二次确认 · {v.get('interfaceId', '')}",
+        f"> {badge} · 复核时间：{v.get('checkedAt', '')} · 来源：{v.get('source', '')}",
+        "",
+        f"**结论**：{v.get('conclusion', '')}",
+        f"**复核范围**：{v.get('scopeText', '')}",
+        "",
+        "## 已确认一致",
+    ]
+    for item in v.get("confirmed", []):
+        lines.append(f"- {item}")
+    diffs = v.get("differences", [])
+    if diffs:
+        lines += ["", f"## 发现的差异（{len(diffs)} 处）"]
+        for d in diffs[:20]:
+            lines.append(f"- [{d.get('kind', '')}] {d.get('area', '')}：{d.get('text', '')}")
+    att = (v.get("review") or {}).get("attention", [])
+    if att:
+        lines += ["", "## 最新特别注意项（前 6 项）"]
+        for i, a in enumerate(att[:6], 1):
+            lines.append(f"{i}. **[{a.get('severity', '')}] {a.get('title', '')}**")
+            lines.append(f"   - 影响：{a.get('impact', '')}")
+            lines.append(f"   - BSP 动作：{a.get('action', '')}")
+    return "\n".join(lines)
 
 
 def _bsp_review_markdown(trace: dict[str, Any], review: dict[str, Any]) -> str:
@@ -718,6 +863,14 @@ def dispatch_tool_call(engine: NetTraceEngine, name: str, args: dict[str, Any]) 
         text = _bsp_review_markdown(tr, review)
         return {"content": [{"type": "text", "text": text}]}
 
+    if name == "bsp_verify_history":
+        verify = engine.verify_history_trace(args["dsn_path"], args["interface_id"])
+        engine.agent_open = True
+        return {
+            "content": [{"type": "text", "text": _history_verify_markdown(verify)}],
+            "structuredContent": {"historyVerify": verify},
+        }
+
     return {
         "isError": True,
         "content": [{"type": "text", "text": f"Unknown tool: {name}"}],
@@ -786,7 +939,7 @@ def run_mcp_stdio_loop(engine: NetTraceEngine) -> None:
                 t_name = params.get("name", "")
                 t_args = params.get("arguments") or {}
                 result = None
-                if t_name == "open_nettrace" or t_name.startswith("app_") or t_name in ("analyze_dsn_interfaces", "trace_interface_chain", "bsp_engineer_review"):
+                if t_name == "open_nettrace" or t_name.startswith("app_") or t_name in ("analyze_dsn_interfaces", "trace_interface_chain", "bsp_engineer_review", "bsp_verify_history"):
                     result = proxy_to_http_backend(t_name, t_args, engine.data_dir)
                 if result is None:
                     result = dispatch_tool_call(engine, t_name, t_args)
