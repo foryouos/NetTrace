@@ -115,7 +115,8 @@ def install_dsh(home: Path, project: Path | None, dry: bool) -> None:
     web_patch = home / ".dsh" / "profiles" / "web" / "cordis.patch.yml"
     if web_patch.is_file() or not dry:
         merge_marked(web_patch, patch, "dsh", dry)
-    print("  提示：先执行 dsh plugin --profile web add @deepseek-ai/dsh-mcp-client (>=0.1.5-rc.1)")
+    print("  推荐：DSH 插件页直接添加 https://github.com/foryouos/NetTrace.git（根 package.json 已声明组合包）")
+    print("  可选：dsh plugin --profile web add @deepseek-ai/dsh-mcp-client (>=0.1.5-rc.1) 走官方 MCP 桥")
     print("  工具名：mcp__nettrace__* 与 mcp__universal_netlist__*；重启 dsh 生效")
 
 

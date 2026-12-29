@@ -1,0 +1,7 @@
+# DeepSeek Harness 组合包补丁（仓库根 package.json 的 dsh.bundle.patch）
+# 安装：在 DSH 插件页添加 https://github.com/foryouos/NetTrace.git
+# 激活 dsh-nettrace（deepseek/mcp-bridge.mjs）：自有 Cordis 桥，按自身位置解析 bin/*.py，
+# 无需绝对路径或额外依赖，工具名为 mcp__nettrace__* 与 mcp__universal_netlist__*。
+- insert:
+    - id: dsh-nettrace
+      name: 'dsh-nettrace'

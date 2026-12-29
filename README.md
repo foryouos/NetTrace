@@ -46,7 +46,9 @@ python NetTrace/workbuddy/install.py
 在保持 WorkBuddy 功能完全不变的前提下，仓库同时提供 DeepSeek Harness（官方 MCP 桥 + Agent Plugins 1.0 + 原生 Skill）、Cursor、OpenAI Codex、Google Antigravity 的清单与配置适配：
 
 ```bash
-python platforms/install.py --target dsh    # DeepSeek Harness（优先）
+# DeepSeek Harness 插件页直接添加 https://github.com/foryouos/NetTrace.git
+# 根 package.json 已声明 dsh.bundle.patch，自动注册 40 个 mcp__nettrace__* / mcp__universal_netlist__* 工具
+python platforms/install.py --target dsh    # 另外部署原生 Skill
 python platforms/install.py --target all    # 全部平台，只写配置、不改动运行代码
 ```
 

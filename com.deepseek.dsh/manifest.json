@@ -17,8 +17,9 @@
     "agents": false
   },
   "dsh": {
-    "mcpBridge": "deepseek/cordis.patch.yml",
+    "bundle": "package.json",
+    "mcpBridge": "cordis.patch.yml",
     "skillRank": 200,
-    "notes": "优先使用官方 @deepseek-ai/dsh-mcp-client 桥接（0.1.5-rc.1+）；也可通过 dspack-loader 直接加载根 plugin.json。"
+    "notes": "优先直接安装仓库根组合包（package.json 声明 dsh.bundle.patch，激活 deepseek/mcp-bridge.mjs 纯 Cordis 桥）；也可通过 dspack-loader 加载根 plugin.json，或选择可选官方 @deepseek-ai/dsh-mcp-client 桥。"
   }
 }

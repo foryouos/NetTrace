@@ -1,0 +1,41 @@
+{
+  "name": "dsh-nettrace",
+  "version": "1.1.2",
+  "private": true,
+  "type": "module",
+  "description": "NetTrace · 原理图链路透视插件（DeepSeek Harness 组合包）：将已有 stdio MCP 服务桥接为 DSH 原生工具，不改动 WorkBuddy / Cursor / Codex 侧文件。",
+  "license": "MIT",
+  "main": "./deepseek/mcp-bridge.mjs",
+  "exports": {
+    ".": "./deepseek/mcp-bridge.mjs"
+  },
+  "engines": {
+    "node": ">=22.19",
+    "python": ">=3.10"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "files": [
+    "cordis.patch.yml",
+    "deepseek/mcp-bridge.mjs",
+    "bin",
+    "ui",
+    "skills",
+    "plugin.json",
+    "com.deepseek.dsh",
+    "docs",
+    "README.md",
+    "package.json"
+  ],
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "nettrace",
+    "schematic",
+    "mcp"
+  ]
+}
