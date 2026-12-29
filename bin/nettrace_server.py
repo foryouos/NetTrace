@@ -607,6 +607,12 @@ class NetTraceEngine:
                 ]
                 chosen_id = interface_id or self.current_interface_id
                 valid_ids = {i["id"].upper(): i["id"] for i in ifaces_public}
+                if chosen_id and chosen_id.upper() not in valid_ids:
+                    # 旧会话保存的是归并前天线座 ID（ANT1/GPS_ANT 等）时，自动落到对应无线功能模块
+                    for item in ifaces_public:
+                        if chosen_id.upper() in {str(a).upper() for a in item.get("antRefs", [])}:
+                            chosen_id = item["id"]
+                            break
                 if not chosen_id or chosen_id.upper() not in valid_ids:
                     chosen_id = ifaces_public[0]["id"] if ifaces_public else None
                 else:

@@ -1,6 +1,6 @@
 ---
 name: nettrace
-description: 打开并使用 NetTrace 原理图链路透视插件分析 Cadence OrCAD (.DSN)、Altium、KiCad 原理图的对外接口（eDP、MiniDP、USB、串口、网口、Camera、Touch 等），跨页追踪至主控 SoC 的完整信号链路、转换芯片、电源/背光控制、精确 GPIO 编号及 ERC 硬件连接异常诊断；内置 BSP 工程师 Agent 角色，按驱动调试视角给出特别注意事项、关联关系与 bring-up 顺序。
+description: 打开并使用 NetTrace 原理图链路透视插件分析 Cadence OrCAD (.DSN)、Altium、KiCad 原理图的对外接口（eDP、MiniDP、USB、串口、网口、Camera、Touch、WiFi/蓝牙、GPS 定位、NFC 等，射频天线自动归并到对应无线功能模块），跨页追踪至主控 SoC 的完整信号链路、转换芯片、电源/背光控制、精确 GPIO 编号及 ERC 硬件连接异常诊断；内置 BSP 工程师 Agent 角色，按驱动调试视角给出特别注意事项、关联关系与 bring-up 顺序。
 ---
 
 # NetTrace · 原理图链路透视技能
@@ -14,7 +14,7 @@ description: 打开并使用 NetTrace 原理图链路透视插件分析 Cadence 
    - 用户也可以直接将 `.DSN` 文件拖入插件左侧虚线框内自动解析。
 
 2. **自动化跨页链路追踪与 AI 辅助审图**：
-   - 调用 `analyze_dsn_interfaces` 获取整板所有对外接口清单、跨页范围、GPIO 控制数与 ERC 告警统计。
+   - 调用 `analyze_dsn_interfaces` 获取整板所有对外接口清单、跨页范围、GPIO 控制数与 ERC 告警统计（射频天线座已按服务的芯片自动归并为 WiFi/蓝牙、GPS 定位、NFC 功能项；其 `lanes` 为模块至天线座的射频馈电，`upstreamLanes` 为模块与 SoC 的主控/通信/控制链路）。
    - 调用 `trace_interface_chain` 获取特定接口（如 `EDP`、`MINIDP1`、`USB-C2`、`COM1`）从接口座子经过 ESD 保护、耦合电容/共模电感、桥接转换芯片（如 MIPI→eDP `CS5523`、USB Hub `FE8.1`、USB→UART `CP2102N`、PD 芯片 `RT1715`）、负载开关/LDO/升压芯片、MOSFET 电平转换直至主控 SoC 的完整拓扑。
    - 如需进一步底层网表核查，可直接调用本插件自动集成的 `universal-netlist` 连接器工具（`query_component`、`query_xnet_by_pin`、`query_page`、`run_erc`、`render_page`；WorkBuddy 中通常显示为 `mcp__universal-netlist__<工具名>`）。该连接器为本地 stdio 进程，无授权步骤；若提示未连接，请告知用户检查本机 `universal-netlist` 是否已安装。
    - **BSP 工程师 Agent（驱动调试视角，必做）**：调用 `bsp_engineer_review`（参数 `dsn_path` + `interface_id`）让插件内置的「BSP 工程师 Agent」角色输出审图结论；或在 `open_nettrace` 中传 `agent="bsp"` 直接在 WebUI 打开右侧审图面板。AI 分析原理图时应以该角色的输出为主线回答问题，内容包含：

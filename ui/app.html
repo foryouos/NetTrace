@@ -612,6 +612,23 @@ container holding the app. Specify either width or maxWidth, and either height o
     </g>`}function Gd(e,t){return t==="all"?!0:t==="diff"?e.category==="diff":t==="power"?e.category==="power"||e.gpioPill&&(e.connSignal||"").toUpperCase().includes("BL"):t==="gpio"?e.category==="gpio"||e.category==="ctrl"||!!e.gpioPill:!0}function pinBrief(e){
 let s=[e.connSignal,e.netRight,e.ctrlName,e.bridgeRightPin,e.bridgeLeftPin,e.connPinLabel].filter(Boolean).join(" ").toUpperCase(),
  c=e.category||"",role=e.ctrlRole||"";
+ if(c==="rf"||e.subType==="rf_feed"){if(/NFC/.test(s))return"NFC射频";if(/GPS/.test(s))return"GPS射频";return"WiFi射频"}
+ if(/1PPS|\bPPS\b|PPS_GPS/.test(s))return"PPS授时";
+ if(/GPS_TX|GPS.*_TX/.test(s))return"GPS发送";
+ if(/GPS_RX|GPS.*_RX/.test(s))return"GPS接收";
+ if(/GPS_PWR_EN/.test(s))return"电源使能";
+ if(/LNA_EN|ANT_ON/.test(s))return"天线LNA";
+ if(/CONN_WF_CTRL|WRI[0-4]\b/.test(s))return"WiFi控制";
+ if(/WB_PTA/.test(s))return"共存仲裁";
+ if(/BT_CLK/.test(s))return"蓝牙时钟";
+ if(/BT_DATA/.test(s))return"蓝牙数据";
+ if(/BT_[IQ][PN]/.test(s))return"蓝牙接口";
+ let wm=s.match(/WF([01])_[IQ][PN]/);if(wm)return"WiFi"+wm[1]+"链路";
+ if(/XO_WCN|X26M|XO_IN/.test(s))return"晶振时钟";
+ if(/I2C\d_SDA/.test(s))return"I2C数据";
+ if(/I2C\d_SCL/.test(s))return"I2C时钟";
+ if(/NFC_EN/.test(s))return"NFC使能";
+ if(/WAKEUP|WAKE_REQ/.test(s))return"唤醒控制";
 if(/BL_ENABLE|BL_EN|BACKLIGHT_EN|BLK_EN/.test(s))return"背光使能";
 if(/PWM|DIM/.test(s))return"背光调光";
 if(/V12_BLK|VBLK|BACKLIGHT_PWR|BL_PWR/.test(s))return"背光供电";
@@ -691,7 +708,7 @@ if(cust.length){
 }
 let linkMap={};for(let S of G){let k=S.bridgeRef;if(k)(linkMap[k]=linkMap[k]||[]).push(String(S.connPinLabel||"").replace(/^Pin\s+/,"P"))}
 let linkTxt=Object.keys(linkMap).map(k=>k+" ⇄ "+linkMap[k].join("/")).join("  ·  ");
-if(linkTxt){
+if(linkTxt&&!e.moduleRef){
  let w=Math.min(960,linkTxt.length*7.8+30);
  N.push(`<g transform="translate(${m+30}, 46)"><rect x="0" y="-13" width="${w}" height="24" rx="5" fill="#f0f9ff" stroke="#0284c7" stroke-width="1.2"/><text x="10" y="3" font-size="10.5" font-weight="700" fill="#0369a1" font-family="ui-monospace,Consolas,monospace">接口直连芯片：${$(linkTxt)}</text></g>`);
 }
@@ -809,13 +826,16 @@ case"camera":return lFpc(7,8,50,34);
 case"display":if(u.includes("HDMI"))return lIconBody("hdmi","","");return lFpc(5,9,54,32);
 default:break}
 if(e==="power")return'<rect x="9" y="6" width="46" height="36" rx="4" fill="#e2e8f0" stroke="#64748b" stroke-width="2"/><rect x="13" y="9.5" width="38" height="29" rx="2.5" fill="#1e293b"/><circle cx="32" cy="24" r="11.5" fill="#94a3b8" stroke="#cbd5e1" stroke-width="1.5"/><circle cx="32" cy="24" r="7.5" fill="#0f172a"/><circle cx="32" cy="24" r="2.8" fill="#fbbf24"/><circle cx="5" cy="24" r="2.2" fill="#94a3b8" stroke="#475569" stroke-width="1"/><circle cx="59" cy="24" r="2.2" fill="#94a3b8" stroke="#475569" stroke-width="1"/>';
+if(e==="wifi")return'<rect x="6" y="7" width="52" height="34" rx="5" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/><path d="M18 23 C24 15 40 15 46 23" fill="none" stroke="#1d4ed8" stroke-width="3" stroke-linecap="round"/><path d="M23 28.5 C27 23.5 37 23.5 41 28.5" fill="none" stroke="#2563eb" stroke-width="3" stroke-linecap="round"/><circle cx="32" cy="33.5" r="2.8" fill="#1d4ed8"/>';
+if(e==="gps")return'<rect x="6" y="7" width="52" height="34" rx="5" fill="#ecfdf5" stroke="#059669" stroke-width="1.8"/><circle cx="32" cy="24" r="10.5" fill="none" stroke="#059669" stroke-width="2.4"/><path d="M32 10 V16 M32 32 V38 M18 24 H24 M40 24 H46" stroke="#059669" stroke-width="2.4" stroke-linecap="round"/><circle cx="32" cy="24" r="3.5" fill="#047857"/>';
+if(e==="nfc")return'<rect x="6" y="7" width="52" height="34" rx="5" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.8"/><path d="M22 18 C17 22 17 26 22 30" fill="none" stroke="#5b21b6" stroke-width="2.6" stroke-linecap="round"/><path d="M28 15 C21.5 20 21.5 28 28 33" fill="none" stroke="#6d28d9" stroke-width="2.6" stroke-linecap="round"/><path d="M34 18 C39 22 39 26 34 30" fill="none" stroke="#7c3aed" stroke-width="2.6" stroke-linecap="round"/><path d="M40 15 C46.5 20 46.5 28 40 33" fill="none" stroke="#8b5cf6" stroke-width="2.6" stroke-linecap="round"/>';
 if(e==="rf")return'<path d="M22 6 H42 L50 14 V34 L42 42 H22 L14 34 V14 Z" fill="#fbbf24" stroke="#b45309" stroke-width="2" stroke-linejoin="round"/><circle cx="32" cy="24" r="12" fill="#fef3c7" stroke="#d97706" stroke-width="1.5"/><circle cx="32" cy="24" r="7" fill="#78350f"/><circle cx="32" cy="24" r="2.2" fill="#fbbf24"/>';
 if(e==="audio")return'<rect x="8" y="7" width="48" height="34" rx="4" fill="#475569" stroke="#1e293b" stroke-width="2"/><rect x="12" y="10.5" width="40" height="27" rx="2.5" fill="#1f2937"/><circle cx="32" cy="24" r="11.5" fill="#cbd5e1"/><circle cx="32" cy="24" r="8.5" fill="#0f172a"/><circle cx="32" cy="24" r="4" fill="#334155"/>';
 if(e==="panel"){let s='<rect x="6" y="12" width="52" height="24" rx="2" fill="#1f2937" stroke="#0f172a" stroke-width="1.5"/>';for(let k=0;k<5;k++)for(let j=0;j<2;j++)s+='<rect x="'+(11+k*9.5)+'" y="'+(17+j*10)+'" width="4.5" height="5" fill="#fbbf24" stroke="#b45309" stroke-width=".6"/>';return s}
 return'<path d="M8 12 H56 L53 36 H11 Z" fill="#f5f5f4" stroke="#a8a29e" stroke-width="1.8"/><path d="M23 12 L25 7 H39 L41 12" fill="#e7e5e4" stroke="#a8a29e" stroke-width="1.5"/><rect x="13" y="16" width="38" height="15" rx="2" fill="#44403c"/>'+pins(17,18,8,4,3.5,0,11,"#fbbf24")}
 function lFpc(x,y,w,h){let s='<rect x="'+x+'" y="'+(y+h*0.32)+'" width="'+w+'" height="'+(h*0.68)+'" rx="2" fill="#e7e5e4" stroke="#a8a29e" stroke-width="1.5"/><rect x="'+(x+1.5)+'" y="'+(y+h*0.05)+'" width="'+(w-3)+'" height="'+(h*0.34)+'" rx="1.5" fill="#1f2937" stroke="#0f172a" stroke-width="1"/><rect x="'+(x+w*0.2)+'" y="2" width="'+(w*0.6)+'" height="'+(y+h*0.3)+'" fill="#d97706"/><rect x="'+(x+w*0.2)+'" y="2" width="'+(w*0.6)+'" height="4" fill="#2563eb"/>';let n=Math.max(8,Math.floor(w/2.2));for(let i=0;i<n;i++)s+='<rect x="'+(x+3+i*((w-6)/n)).toFixed(1)+'" y="'+(y+h*0.42).toFixed(1)+'" width="1.1" height="'+(h*0.44).toFixed(1)+'" fill="#f59e0b"/>';return s}
 function lS(e,t,n){return'<svg viewBox="0 0 64 48" width="46" height="35" style="display:block">'+lIconBody(e,t,n)+'</svg>'}
-function lConnKind(e){let s=((e.title||"")+" "+(e.subtitle||"")+" "+(e.partName||"")+" "+(e.description||"")).toUpperCase();if(s.includes("MINIDP")||s.includes("MINI DP")||s.includes("MINI-DP"))return["minidp","","MiniDP"];if(s.includes("HDMI"))return["display","HDMI",""];if(s.includes("EDP")||s.includes("LVDS")||s.includes("FPC")||s.includes("MIPI DSI"))return["display","eDP FPC",""];if(s.includes("TYPE-C")||s.includes("USBC")||s.includes("USB-C")||s.includes("TYPEC"))return["usbc","USB Type-C",""];if(s.includes("USB"))return["usb","USB 2.0","\u53cc\u5c42 Type-A"];if(s.includes("LAN")||s.includes("RJ45")||s.includes("ETH")||s.includes("1000M"))return s.includes("COM")||s.includes("UART")||s.includes("RS232")?["uart","COM RJ45","RJ45 \u4e32\u53e3\u5ea7"]:["lan","RJ45",""];if(s.includes("DEBUG")||s.includes("HEADER")||s.includes("JTAG"))return["uart","Debug Header","Header"];if(s.includes("UART")||s.includes("RS232")||s.includes("COM"))return["uart","RS232 DB9",""];if(s.includes("CAM")||s.includes("CSI"))return["camera","CSI",""];if(s.includes("AUDIO")||s.includes("HP")||s.includes("MIC")||s.includes("SPEAKER"))return["audio","Audio",""];if(s.includes("DC")||s.includes("PWR")||s.includes("POWER")||s.includes("12V")||s.includes("24V"))return["power","DC",""];if(s.includes("ANT")||s.includes("RF")||s.includes("WIFI"))return["rf","ANT",""];return["conn",e.title||"",e.subtitle||""]}
+function lConnKind(e){let s=((e.title||"")+" "+(e.subtitle||"")+" "+(e.partName||"")+" "+(e.description||"")).toUpperCase();if(s.includes("天线")||s.includes("NFC_ANT")||s.includes("无线射频前端"))return["rf","ANT",""];if(s.includes("MINIDP")||s.includes("MINI DP")||s.includes("MINI-DP"))return["minidp","","MiniDP"];if(s.includes("HDMI"))return["display","HDMI",""];if(s.includes("EDP")||s.includes("LVDS")||s.includes("FPC")||s.includes("MIPI DSI"))return["display","eDP FPC",""];if(s.includes("TYPE-C")||s.includes("USBC")||s.includes("USB-C")||s.includes("TYPEC"))return["usbc","USB Type-C",""];if(s.includes("USB"))return["usb","USB 2.0","\u53cc\u5c42 Type-A"];if(s.includes("LAN")||s.includes("RJ45")||s.includes("ETH")||s.includes("1000M"))return s.includes("COM")||s.includes("UART")||s.includes("RS232")?["uart","COM RJ45","RJ45 \u4e32\u53e3\u5ea7"]:["lan","RJ45",""];if(s.includes("DEBUG")||s.includes("HEADER")||s.includes("JTAG"))return["uart","Debug Header","Header"];if(s.includes("UART")||s.includes("RS232")||s.includes("COM"))return["uart","RS232 DB9",""];if(s.includes("CAM")||s.includes("CSI"))return["camera","CSI",""];if(s.includes("AUDIO")||s.includes("HP")||s.includes("MIC")||s.includes("SPEAKER"))return["audio","Audio",""];if(s.includes("DC")||s.includes("PWR")||s.includes("POWER")||s.includes("12V")||s.includes("24V"))return["power","DC",""];if(s.includes("ANT")||s.includes("RF")||s.includes("WIFI"))return["rf","ANT",""];return["conn",e.title||"",e.subtitle||""]}
 function lConnIcon(e,x,y){let k=lConnKind(e);return'<g transform="translate('+x+','+y+') scale(0.68)">'+lIconBody(k[0],k[1],k[2])+'</g>'}function lEsc(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")}
 function lLanePins(lbl){let s=String(lbl||"").replace(/\(\s*\d+\s*p\s*\)/ig,""),out=[];let ab=s.match(/[AB]\d{1,2}/gi);if(ab&&ab.length){for(let x of ab){let k=x.toUpperCase();if(out.indexOf(k)<0)out.push(k)}return out}let pi=s.toUpperCase().indexOf("PIN");let seg=pi>=0?s.slice(pi+3):s;let rm=seg.match(/(\d+)\s*[-–~]\s*(\d+)/);if(rm){let a=+rm[1],b=+rm[2];if(b>=a&&b-a<=80)for(let i=a;i<=b;i++)out.push(i);return out}let nums=seg.match(/\d+/g)||[];for(let x of nums){let v=+x;if(out.indexOf(v)<0)out.push(v)}return out}
 function lSocketPanel(e,lanes,x,y,w,h){let k=lConnKind(e||{}),kind=k[0],t=(k[1]||"").toUpperCase(),n=k[2]||"",all=Array.isArray(lanes)?lanes:[],isSerRj=(kind==="uart"&&(n.toUpperCase().indexOf("RJ45")>=0||t.indexOf("RJ45")>=0)),isHdmi=(kind==="display"&&t.indexOf("HDMI")>=0);
@@ -1069,7 +1089,7 @@ if(!x.board){t.innerHTML=cS(),uS(),_restoreScroll();return}let i=x.board,n=x.act
         </div>
 
         <div class="nt-iface-list">
-          ${o.map(a=>{let l=a.id===x.selectedInterfaceId,c=a.gpioCount>0?`${a.gpioCount} \u63A7\u5236\u811A`:a.pageCode||`${a.pinCount} Pin`;return`
+          ${o.map(a=>{let l=a.id===x.selectedInterfaceId,c=a.badgeLabel||(a.gpioCount>0?`${a.gpioCount} \u63A7\u5236\u811A`:a.pageCode||`${a.pinCount} Pin`);return`
               <div class="nt-iface-card ${l?"active":""}" data-iface-id="${$(a.id)}">
                 <div class="nt-iface-icon">${lS(a.icon,a.name,a.subtitle)}</div>
                 <div class="nt-iface-meta">

@@ -580,6 +580,32 @@ class SchematicAnalyzer:
                 "priority": 45,
             })
 
+        # RF 天线插座不按物理天线逐个暴露，而是归并到其实际服务的无线功能模块
+        # (如 ANT1/ANT2 -> WiFi/蓝牙模块、GPS_ANT -> GPS 定位模块、NFC_ANT -> NFC 控制器)，
+        # 便于用户围绕原理图调试目标（主控链路 + 控制脚 + 射频前端）查看。
+        rf_ant_refs = [
+            r for r, comp in sorted(comps.items())
+            if r not in handled and roles.get(r) == "connector" and self._is_rf_antenna_connector(r, comp)
+        ]
+        ant_to_module: dict[str, str | None] = {}
+        module_groups: dict[str, list[str]] = {}
+        for aref in rf_ant_refs:
+            mref = self._resolve_antenna_module(board, aref)
+            ant_to_module[aref] = mref
+            if mref:
+                module_groups.setdefault(mref, []).append(aref)
+
+        existing_ids = {g["id"] for g in grouped_Connector_sets}
+        for mref in sorted(module_groups.keys()):
+            ant_list = sorted(module_groups[mref], key=lambda r: pin_sort_key(r))
+            handled.update(ant_list)
+            meta = self._describe_wireless_module(board, mref, ant_list)
+            base_id = meta["id"]
+            if meta["id"] in existing_ids or meta["id"] in comps:
+                meta["id"] = f"{base_id}_{mref}"
+            existing_ids.add(meta["id"])
+            grouped_Connector_sets.append(meta)
+
         for ref, comp in sorted(comps.items()):
             if ref in handled or roles.get(ref) != "connector":
                 continue
@@ -614,6 +640,7 @@ class SchematicAnalyzer:
                 "issueCount": err_cnt + warn_cnt,
                 "gpioCount": len(trace["gpioSummary"]),
                 "priority": item["priority"],
+                **({"moduleRef": item["moduleRef"], "antRefs": item["antRefs"], "badgeLabel": item["badgeLabel"]} if item.get("moduleRef") else {}),
                 "_cachedTrace": trace,
             })
 
@@ -629,6 +656,403 @@ class SchematicAnalyzer:
     def _page_code_of(ref: str, pagemap: dict[str, Any]) -> str:
         infos = pagemap.get("part_pages", {}).get(ref, [])
         return infos[0]["pageCode"] if infos else "P??"
+
+    @staticmethod
+    def _is_rf_antenna_connector(ref: str, comp: dict[str, Any]) -> bool:
+        u = (ref or "").upper()
+        return bool(re.search(r"(^|_)ANT\d*$|^ANT\d*$", u) or "NFC_ANT" in u)
+
+    @staticmethod
+    def _is_rf_passive_block(ref: str, comps: dict[str, Any]) -> bool:
+        v = (comps.get(ref, {}).get("value") or "").upper()
+        d = (comps.get(ref, {}).get("description") or "").upper()
+        return bool(re.search(r"\bDPX\d|SAW\b|SAW /|BAW\b|DIPLEX|DUPLEX|LPF\b|BPF\b|BAND.?PASS", v + " " + d))
+
+    def _rf_feed_paths_to_module(
+        self, board: dict[str, Any], module_ref: str | None, ant_refs: list[str], max_per_ant: int = 8
+    ) -> dict[str, Any]:
+        """从天线插座网络出发，只跨 2 端无源器件与无源射频滤波器（双工器/SAW），寻找通往目标模块 IC 的最短射频通路。
+
+        不跨越电源轨/大扇出网络，避免沿偏置电感误入供电总线；也不把无源射频滤波器当作主控桥片画成转换芯片。
+        """
+        comps = board["components"]
+        nets = board["nets"]
+        roles = board["roles"]
+
+        # module_candidates: module_ref -> set(module pin numbers)
+        module_hits: dict[str, set[str]] = defaultdict(set)
+        # per-antenna shortest paths: (aref, module_pin) -> dict
+        best_paths: dict[tuple[str, str], dict[str, Any]] = {}
+
+        for aref in ant_refs:
+            apins = comps.get(aref, {}).get("pins", {})
+            start_nets: dict[str, list[str]] = {}
+            for pn, pi in sorted(apins.items(), key=lambda x: pin_sort_key(x[0])):
+                net = pi.get("net", "NC")
+                if not net or net == "NC" or is_ground_net(net):
+                    continue
+                start_nets.setdefault(net, []).append(pn)
+
+            for start_net, a_pins_list in sorted(start_nets.items()):
+                # state: (cur_net, via_refs_tuple, passive_list, filter_list, hops)
+                q: deque = deque([(start_net, (), [], [], 0)])
+                min_hops_seen: dict[str, int] = {start_net: 0}
+                found_for_ant: dict[str, dict[str, Any]] = {}
+                while q:
+                    cur_net, via_tuple, pass_list, filt_list, hops = q.popleft()
+                    if hops > 10 or len(via_tuple) > 14:
+                        continue
+                    if min_hops_seen.get(cur_net, 99) < hops:
+                        continue
+
+                    # Record hits on module IC or candidate active bridge ICs
+                    for r, pins_on_net in nets.get(cur_net, {}).items():
+                        if r in ant_refs:
+                            continue
+                        r_role = roles.get(r)
+                        r_pins = comps.get(r, {}).get("pins", {})
+                        is_target = (module_ref is not None and r == module_ref)
+                        is_cand = (
+                            module_ref is None
+                            and r_role == "bridge_ic"
+                            and len(r_pins) >= 8
+                            and not self._is_rf_passive_block(r, comps)
+                        )
+                        if is_target or is_cand:
+                            for mpn in pins_on_net:
+                                if module_ref is not None and is_target:
+                                    if mpn in found_for_ant:
+                                        continue
+                                    entry = {
+                                        "antRef": aref,
+                                        "antPins": list(a_pins_list),
+                                        "antNet": start_net,
+                                        "modulePin": mpn,
+                                        "modulePinName": r_pins.get(mpn, {}).get("name", mpn),
+                                        "chipNet": cur_net,
+                                        "passives": list(pass_list),
+                                        "rfFilters": list(filt_list),
+                                        "hops": hops,
+                                    }
+                                    found_for_ant[mpn] = entry
+                                    key = (aref, mpn)
+                                    if key not in best_paths:
+                                        best_paths[key] = entry
+                                elif module_ref is None and is_cand:
+                                    module_hits[r].add(mpn)
+                    if module_ref is not None and len(found_for_ant) >= max_per_ant:
+                        break
+
+                    for r, rpins in nets.get(cur_net, {}).items():
+                        if r in ant_refs or r == board.get("socRef") or r in via_tuple:
+                            continue
+                        r_role = roles.get(r)
+                        c_pins = comps.get(r, {}).get("pins", {})
+                        if r_role in {"cap", "res", "bead", "ind", "short"} and len(c_pins) == 2:
+                            if r_role in {"res", "cap"} and self._is_pullup_resistor_to_rail(r, cur_net, comps, nets):
+                                continue
+                            for op, oinfo in c_pins.items():
+                                onet = oinfo.get("net", "")
+                                if not onet or onet in (cur_net,) or is_ground_net(onet) or onet == "NC":
+                                    continue
+                                deg = sum(len(v) for v in nets.get(onet, {}).values())
+                                if is_any_power_net(onet, deg) or is_global_power_rail(onet, deg) or deg > 60:
+                                    continue
+                                if min_hops_seen.get(onet, 99) < hops + 1:
+                                    continue
+                                min_hops_seen[onet] = min(min_hops_seen.get(onet, 99), hops + 1)
+                                q.append((onet, via_tuple + (r,), pass_list + [{
+                                    "refdes": r, "kind": r_role, "value": comps[r].get("value", ""),
+                                }], filt_list, hops + 1))
+                        elif self._is_rf_passive_block(r, comps) and r_role not in {"regulator", "soc"}:
+                            if len(filt_list) >= 4:
+                                continue
+                            for op, oinfo in c_pins.items():
+                                onet = oinfo.get("net", "")
+                                if not onet or onet == cur_net or is_ground_net(onet) or onet == "NC":
+                                    continue
+                                deg = sum(len(v) for v in nets.get(onet, {}).values())
+                                if is_any_power_net(onet, deg) or is_global_power_rail(onet, deg) or deg > 60:
+                                    continue
+                                if min_hops_seen.get(onet, 99) < hops + 1:
+                                    continue
+                                min_hops_seen[onet] = min(min_hops_seen.get(onet, 99), hops + 1)
+                                q.append((onet, via_tuple + (r,), pass_list, filt_list + [r], hops + 1))
+
+        return {"moduleHits": module_hits, "paths": best_paths}
+
+    def _resolve_antenna_module(self, board: dict[str, Any], aref: str) -> str | None:
+        comps = board["components"]
+        pagemap = board["pagemap"]
+        res = self._rf_feed_paths_to_module(board, None, [aref])
+        hits: dict[str, set[str]] = res["moduleHits"]
+        if not hits:
+            # 退而按同页连接关系寻找无线主芯片（例如天线网络命名独立、中间跨接特殊器件）
+            page = self._page_of(aref, pagemap).upper()
+            cand_same_page = [
+                r for r, c in comps.items()
+                if board["roles"].get(r) == "bridge_ic" and len(c.get("pins", {})) >= 12
+                and self._page_of(r, pagemap).upper() == page
+                and not self._is_rf_passive_block(r, comps)
+            ]
+            if len(cand_same_page) == 1:
+                return cand_same_page[0]
+            return None
+        ant_page = self._page_of(aref, pagemap).upper()
+        best_ref = sorted(
+            hits.keys(),
+            key=lambda r: (
+                0 if self._page_of(r, pagemap).upper() == ant_page else 1,
+                -len(hits[r]),
+                r,
+            ),
+        )[0]
+        return best_ref
+
+    def _describe_wireless_module(self, board: dict[str, Any], module_ref: str, ant_list: list[str]) -> dict[str, Any]:
+        comps = board["components"]
+        nets = board["nets"]
+        comp = comps.get(module_ref, {})
+        val = comp.get("value") or module_ref
+        part_short = val.split("/")[0].strip() or val
+        pg = self._page_of(module_ref, board["pagemap"])
+        pin_nets = " ".join(str(pi.get("net") or "") + " " + str(pi.get("name") or "") for pi in comp.get("pins", {}).values())
+        hay = f"{val} {comp.get('description', '')} {pg} {pin_nets}".upper()
+
+        if re.search(r"\bNFC\b|NFC-|PN7220|PN7150|PN532|MFRC|ST25R|CLRC663", hay):
+            func = "nfc"
+            category, icon, base_id = "nfc", "nfc", "NFC"
+            name = f"NFC 近场通信 ({part_short})"
+            badge_sub = f"{'/'.join(ant_list)} 线圈 · {module_ref} · I2C/中断"
+            badge_label = "NFC/I2C"
+            priority = 63
+            role_badge = "NFC 近场通信控制器"
+        elif re.search(r"\bGPS\b|GNSS|BEIDOU|LC79|LC76|LC86|NEO-|\bPPS\b", hay):
+            func = "gps"
+            category, icon, base_id = "gps", "gps", "GPS"
+            name = f"GPS 定位 ({part_short})"
+            badge_sub = f"{ '/'.join(ant_list) } 天线 · {module_ref} · UART/PPS"
+            badge_label = "GNSS"
+            priority = 66
+            role_badge = "GNSS 卫星定位模块"
+        elif re.search(r"WIFI|WF_BT|WLAN|MT663|MT79\d|MT76\d|BCM43|CYW|RTL8\d\d|CONN_WF|CONN_BT|\bWCN\b|BLUETOOTH", hay):
+            func = "wifi_bt"
+            category, icon, base_id = "wifi", "wifi", "WIFI_BT"
+            name = f"WiFi / 蓝牙 ({part_short})"
+            badge_sub = f"{'/'.join(ant_list)} 天线 · {module_ref} · 主控+射频"
+            badge_label = "WiFi/BT"
+            priority = 74
+            role_badge = "WiFi / 蓝牙无线模块"
+        else:
+            func = "rf"
+            category, icon, base_id = "rf", "rf", f"RFMOD_{module_ref}"
+            name = f"无线射频模块 ({part_short})"
+            badge_sub = f"{'/'.join(ant_list)} 天线 · {module_ref} · 射频前端"
+            badge_label = "RF模块"
+            priority = 40
+            role_badge = "无线射频模块"
+
+        return {
+            "id": base_id,
+            "refs": list(ant_list),
+            "category": category,
+            "icon": icon,
+            "name": name,
+            "badgeSub": badge_sub,
+            "priority": priority,
+            "moduleRef": module_ref,
+            "antRefs": list(ant_list),
+            "funcKind": func,
+            "badgeLabel": badge_label,
+            "roleBadge": role_badge,
+        }
+
+    def _trace_wireless_module_internal(self, board: dict[str, Any], iface_meta: dict[str, Any]) -> dict[str, Any]:
+        comps = board["components"]
+        nets = board["nets"]
+        roles = board["roles"]
+        pagemap = board["pagemap"]
+        soc_ref = board["socRef"]
+
+        module_ref = str(iface_meta["moduleRef"])
+        ant_refs = list(iface_meta.get("antRefs") or iface_meta["refs"])
+        visited_pages: set[str] = set()
+        for r in ant_refs + [module_ref]:
+            pc = self._page_code_of(r, pagemap)
+            if pc != "P??":
+                visited_pages.add(pc)
+
+        lanes: list[dict[str, Any]] = []
+        middle_chips: dict[str, dict[str, Any]] = {}
+        esd_blocks: dict[str, dict[str, Any]] = {}
+        gpio_summary: list[dict[str, Any]] = []
+        seen_gpios: set[str] = set()
+        erc_issues: list[dict[str, Any]] = []
+        seen_erc_keys: set[str] = set()
+        shield_nets: set[str] = set()
+        nc_pins: list[str] = []
+
+        def add_erc(code: str, severity: str, title: str, detail: str, target_ref: str = "", target_net: str = "", lane_id: str = "") -> None:
+            k = f"{code}|{target_ref}|{target_net}|{title}"
+            if k not in seen_erc_keys:
+                seen_erc_keys.add(k)
+                erc_issues.append({
+                    "id": f"erc_{len(erc_issues)+1}",
+                    "code": code,
+                    "severity": severity,
+                    "title": title,
+                    "detail": detail,
+                    "targetRef": target_ref,
+                    "targetNet": target_net,
+                    "laneId": lane_id,
+                })
+
+        self._register_middle_chip(middle_chips, module_ref, comps, roles, pagemap, visited_pages)
+        if iface_meta.get("roleBadge"):
+            middle_chips[module_ref]["roleBadge"] = iface_meta["roleBadge"]
+
+        # 1) 射频/天线馈电下行链路：模块 RF 引脚 -> 匹配网络 -> 天线插座（画布右侧）
+        rf_res = self._rf_feed_paths_to_module(board, module_ref, ant_refs)
+        rf_paths = rf_res["paths"]
+        rf_module_pins: set[str] = set()
+        sorted_keys = sorted(rf_paths.keys(), key=lambda k: (ant_refs.index(k[0]) if k[0] in ant_refs else 99, pin_sort_key(k[1])))
+        for aref, mpn in sorted_keys:
+            entry = rf_paths[(aref, mpn)]
+            rf_module_pins.add(mpn)
+            lane_id = f"lane_rf_{len(lanes)+1}"
+            ant_net = entry["antNet"]
+            self._collect_esd_on_net(ant_net, lane_id, comps, nets, roles, esd_blocks, add_erc)
+            # 天线端 GND/NC 统计
+            for a in ant_refs:
+                for pn, pi in comps.get(a, {}).get("pins", {}).items():
+                    n0 = pi.get("net", "NC")
+                    if n0 == "NC":
+                        if f"{a}.{pn}" not in nc_pins:
+                            nc_pins.append(f"{a}.{pn}")
+                    elif is_ground_net(n0):
+                        shield_nets.add(n0)
+
+            pin_label = self._format_pin_range(aref, entry["antPins"])
+            lanes.append({
+                "id": lane_id,
+                "category": "rf",
+                "subType": "rf_feed",
+                "color": "amber",
+                "polarity": None,
+                "connRef": aref,
+                "connPinLabel": pin_label,
+                "connSignal": ant_net,
+                "netRight": ant_net,
+                "netLeft": entry["chipNet"],
+                "bridgeRef": module_ref,
+                "bridgeRightPin": f"Pin {mpn} ({entry['modulePinName']})",
+                "socPin": None,
+                "socSignal": None,
+                "inlinePassives": entry["passives"],
+                "rfFilterRefs": entry["rfFilters"],
+                "regulator": None,
+                "shifter": None,
+                "gpioPill": None,
+                "errors": [],
+            })
+
+        # 2) 主控侧上行链路：模块主控/通信/控制/供电脚 -> SoC / 电源调节器
+        all_up_lanes, _new_bridges = self._trace_bridge_upstream(
+            module_ref, {module_ref}, set(ant_refs), board, visited_pages, middle_chips,
+            esd_blocks, gpio_summary, seen_gpios, add_erc, None,
+        )
+        upstream_lanes: list[dict[str, Any]] = []
+        for ln in all_up_lanes:
+            m = re.match(r"Pin\s+(\S+)\s*\(", ln.get("bridgeLeftPin") or "")
+            lpin = m.group(1) if m else ""
+            # 射频天线馈电相关引脚已在右侧天线链路呈现，不重复画到 SoC 左侧
+            if lpin in rf_module_pins:
+                continue
+            # 无源射频滤波器不作为上游桥片串入无线主控链路
+            ub = ln.get("upstreamBridge")
+            if ub and self._is_rf_passive_block(ub.get("refdes", ""), comps):
+                continue
+            upstream_lanes.append(ln)
+
+        self._enrich_middle_chips(
+            middle_chips, lanes, upstream_lanes, board, ant_refs, visited_pages, gpio_summary, seen_gpios, add_erc
+        )
+
+        involved_refs = set(ant_refs) | {module_ref} | set(middle_chips.keys()) | set(esd_blocks.keys())
+        for ln in lanes + upstream_lanes:
+            for pas in ln.get("inlinePassives", []):
+                involved_refs.add(pas["refdes"])
+            involved_refs.update(ln.get("rfFilterRefs") or [])
+            if ln.get("regulator"):
+                involved_refs.add(ln["regulator"]["refdes"])
+            if ln.get("shifter"):
+                for sr in ln["shifter"].get("refs", []):
+                    involved_refs.add(sr)
+
+        self._check_erc_and_domain_rules(
+            iface_meta, involved_refs, lanes, upstream_lanes, esd_blocks, board, add_erc
+        )
+
+        if soc_ref:
+            soc_pc = self._page_code_of(soc_ref, pagemap)
+            if soc_pc != "P??":
+                visited_pages.add(soc_pc)
+
+        sorted_pages = sorted(visited_pages, key=lambda x: (int(x[1:]) if x[1:].isdigit() else 99, x))
+        soc_comp = comps.get(soc_ref, {}) if soc_ref else {}
+        soc_pages = sorted({p["pageCode"] for p in pagemap.get("part_pages", {}).get(soc_ref or "", [])})
+        conn_primary = ant_refs[0]
+        conn_pg_info = (pagemap.get("part_pages", {}).get(conn_primary) or [{}])[0]
+
+        ant_vals = sorted({(comps[a].get("value") or "") for a in ant_refs if comps.get(a, {}).get("value")})
+        ant_word = "NFC 天线线圈" if iface_meta.get("funcKind") == "nfc" else ("双射频天线" if len(ant_refs) > 1 else "射频天线")
+        title_right = f"{'/'.join(ant_refs)} · {ant_word}" if len(ant_refs) <= 2 else f"{ant_refs[0]}+{len(ant_refs)-1} · {ant_word}"
+
+        # 汇总说明（info 级，不干扰错误/告警计数）
+        add_erc(
+            "wireless.antenna_functional_group",
+            "info",
+            f"天线已按无线功能归并：{'/'.join(ant_refs)} → {iface_meta['name']}",
+            f"天线插座 {'、'.join(ant_refs)} 并非独立对外总线接口，其射频链路均汇入主控无线模块 {module_ref} ({comps.get(module_ref, {}).get('value', '')})。画布左侧呈现该模块与 {soc_ref or 'SoC'} 的通信/控制/供电链路（BSP 调试主战场），右侧呈现射频馈电匹配网络至天线座。",
+            target_ref=module_ref,
+        )
+
+        result = {
+            "interfaceId": iface_meta["id"],
+            "title": iface_meta["name"],
+            "subtitle": iface_meta["badgeSub"],
+            "category": iface_meta["category"],
+            "moduleRef": module_ref,
+            "pagesCrossed": sorted_pages,
+            "soc": {
+                "refdes": soc_ref or "SOC",
+                "partName": soc_comp.get("value") or "Main SoC",
+                "title": f"{soc_ref} · {soc_comp.get('value', 'SoC')} (SoC)" if soc_ref else "SoC 主处理器",
+                "subtitle": f"主处理器 · {', '.join(soc_pages[:3]) or 'Page 05'}",
+            },
+            "connector": {
+                "refdes": "/".join(ant_refs),
+                "partName": "/".join(ant_vals) or ant_word,
+                "description": f"无线模块射频天线/馈线端口（已归并至 {module_ref}）",
+                "title": title_right,
+                "subtitle": f"{ant_word}与匹配网络 · {conn_pg_info.get('pageCode', '')}",
+                "pageName": conn_pg_info.get("page", ""),
+                "pageCode": conn_pg_info.get("pageCode", ""),
+                "shieldNets": sorted(shield_nets),
+                "ncPinCount": len(nc_pins),
+            },
+            "middleChips": list(middle_chips.values()),
+            "esdBlocks": list(esd_blocks.values()),
+            "lanes": lanes,
+            "upstreamLanes": upstream_lanes,
+            "gpioSummary": gpio_summary,
+            "ercIssues": erc_issues,
+        }
+        try:
+            result["bspReview"] = self._build_bsp_review(result)
+        except Exception:
+            result["bspReview"] = None
+        return result
 
     def _describe_single_connector(self, ref: str, comp: dict[str, Any], pagemap: dict[str, Any]) -> dict[str, Any]:
         val = comp.get("value", "")
@@ -670,6 +1094,10 @@ class SchematicAnalyzer:
         for iface in board["interfaces"]:
             if iface["id"].upper() == interface_id.upper():
                 return iface["_cachedTrace"]
+        # 兼容归并前的旧天线接口 ID（如 ANT1 / GPS_ANT / NFC_ANT1）：自动映射到所属无线功能模块
+        for iface in board["interfaces"]:
+            if any(str(a).upper() == str(interface_id).upper() for a in iface.get("antRefs", [])):
+                return iface["_cachedTrace"]
         if board["interfaces"]:
             return board["interfaces"][0]["_cachedTrace"]
         raise ValueError(f"No external interfaces discovered in {schematic_path}")
@@ -685,6 +1113,9 @@ class SchematicAnalyzer:
         soc_ref = board["socRef"]
         pmic_refs = set(board["pmicRefs"])
         conn_refs = iface_meta["refs"]
+
+        if iface_meta.get("moduleRef"):
+            return self._trace_wireless_module_internal(board, iface_meta)
 
         # Track everything belonging to this interface's functional subgraph
         visited_pages: set[str] = set()
