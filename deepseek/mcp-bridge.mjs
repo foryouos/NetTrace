@@ -135,17 +135,6 @@ class McpStdio {
   }
 }
 
-function toDshParameters(schema) {
-  const props = schema?.properties || {};
-  const required = new Set(schema?.required || []);
-  const out = {};
-  for (const [key, val] of Object.entries(props)) {
-    if (!val || typeof val !== 'object') continue;
-    out[key] = { ...val, required: required.has(key) };
-  }
-  return out;
-}
-
 export function apply(ctx) {
   const clients = [];
   ctx.effect(() => {
@@ -168,7 +157,7 @@ export function apply(ctx) {
           ctx.tools.register({
             name: publicName,
             description: tool.description || tool.name,
-            parameters: toDshParameters(tool.inputSchema),
+            parameters: tool.inputSchema ?? { type: 'object', properties: {} },
             output: {
               schema: { type: 'string' },
               render: (_args, value) => [{ type: 'text', text: String(value) }],
