@@ -1310,9 +1310,15 @@ class SchematicAnalyzer:
         def volt_brief() -> str | None:
             if re.search(r"VBUS", blob):
                 return "VBUS供电"
-            mv = re.search(r"(\d+(?:\.\d+)?)\s*V", nR_u + " " + sig_u)
+            mv = re.search(r"(\d+(?:\.\d+)?)V(?![0-9])", sig_u)
             if mv:
                 return f"{mv.group(1)}V供电"[:8]
+            mv2 = re.search(r"(\d+)V(\d)(?![0-9])", sig_u)
+            if mv2:
+                return f"{mv2.group(1)}.{mv2.group(2)}V供电"
+            mv3 = re.search(r"(\d+(?:\.\d+)?)V(?![0-9])", nR_u)
+            if mv3:
+                return f"{mv3.group(1)}V供电"[:8]
             return "电源供电"
 
         if ln.get("category") == "power":
@@ -1433,6 +1439,8 @@ class SchematicAnalyzer:
             return "硬件复位"
         if re.search(r"FORCEOFF|SHDN|PDN", blob):
             return "关断控制"
+        if re.search(r"PMIC_.*VDC|AUTO_ON", blob):
+            return "开机电源触发"
         if "SCL" in soc_mux or "SCL" in nR_u or "SCL" in sig_u:
             return "配置时钟"
         if "SDA" in soc_mux or "SDA" in nR_u or "SDA" in sig_u:
@@ -1454,7 +1462,10 @@ class SchematicAnalyzer:
                 return "USB供电"
             if re.search(r"(?:USB.*D[PM]|\bDP\b|\bDM\b|USB_DP|USB_DM)", blob):
                 return "USB数据"
-        if re.search(r"I2S|SAI\d|AUDIO|LINEOUT|SPK|MIC", blob):
+        # 电源轨优先于通用控制/音频兜底（避免 VCC5V0_SYS_S5 被标为「功能控制」）
+        if is_any_power_net(sig) and not re.search(r"(?:^|[_\W])(?:EN|RST|INT|CLK|DATA|TX|RX|DET|PWM|WAKE|ON)(?:$|[_\W])", sig_u):
+            return volt_brief()
+        if re.search(r"(?:^|[_\W])(?:I2S|SAI\d|AUDIO|LINEOUT|SPK|MIC)(?:$|[_\W])", blob):
             return "音频信号"
         if re.search(r"MIPI|CSI|CAM", blob) and ln.get("category") == "diff":
             return "摄像头数据"
@@ -1614,7 +1625,104 @@ class SchematicAnalyzer:
             return {"id": ref, "refs": [ref], "category": "power", "icon": "power", "name": "DC 12V 电源输入口", "badgeSub": f"{ref} · {val}", "priority": 68}
         if "ANT" in ref.upper() or "NFC_ANT" in ref.upper():
             return {"id": ref, "refs": [ref], "category": "rf", "icon": "rf", "name": f"RF 天线接口 ({ref})", "badgeSub": f"{ref} · {val}", "priority": 30}
-        return {"id": ref, "refs": [ref], "category": "other", "icon": "conn", "name": f"对外扩展接口 ({ref})", "badgeSub": f"{ref} · {val or f'{npins}-Pin'}", "priority": 50}
+        profiled = self._describe_by_signal_profile(ref, comp, pagemap, board)
+        if profiled:
+            return profiled
+        # 无法从信号推断时，仍以真实引脚网络给出可读描述，而非空泛占位
+        sigs = [
+            str(pi.get("net") or "").strip().upper()
+            for pi in comp.get("pins", {}).values()
+            if pi.get("net") and str(pi.get("net")).upper() != "NC" and not is_ground_net(str(pi.get("net")))
+        ]
+        brief = "/".join(dict.fromkeys(sigs))[:48] or f"{npins}-Pin"
+        return {"id": ref, "refs": [ref], "category": "other", "icon": "conn", "name": "通用扩展接口", "badgeSub": f"{ref} · {brief} · {val or f'{npins}-Pin'}", "priority": 48}
+
+    def _describe_by_signal_profile(
+        self, ref: str, comp: dict[str, Any], pagemap: dict[str, Any], board: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
+        """按连接器真实引脚网络与一跳相邻器件推断具体接口功能，避免泛化命名。"""
+        pins = comp.get("pins", {})
+        nets: list[str] = []
+        for pi in pins.values():
+            n = str(pi.get("net") or "").strip()
+            if n and n.upper() != "NC" and not is_ground_net(n):
+                nets.append(n)
+        if not nets:
+            return None
+        sig = " ".join(nets).upper()
+        ref_u = ref.upper()
+        val = str(comp.get("value") or "")
+        val_u = val.upper()
+        pkg = val or f"{len(pins)}-Pin"
+        page_u = self._page_of(ref, pagemap).upper()
+
+        adj_txt = ""
+        if board:
+            board_nets = board.get("nets", {})
+            comps = board.get("components", {})
+            adj_refs = {
+                f"{r} {comps[r].get('value', '')}"
+                for n in set(nets)
+                for r in board_nets.get(n, {})
+                if r != ref and r in comps
+            }
+            adj_txt = " ".join(sorted(adj_refs)).upper()
+
+        def out(name: str, category: str, icon: str, brief: str, priority: int = 55, **extra: Any) -> dict[str, Any]:
+            return {
+                "id": ref, "refs": [ref], "category": category, "icon": icon,
+                "name": name, "badgeSub": f"{ref} · {brief} · {pkg}",
+                "priority": priority, **extra,
+            }
+
+        # 1) M.2 / NGFF Key-B/M 扩展槽（PCIe/SATA/USB + UIM）
+        if "NGFF" in val_u or "M.2" in val_u or ("UIM_PWR" in sig and ("PERN0" in sig or "SATA" in sig)):
+            return out("M.2 NGFF (SSD/4G) 扩展槽", "other", "conn", "PCIe/SATA/USB + UIM SIM", 62)
+        # 2) Mini PCIe 扩展槽（PCIe x1 + USB + SIM 预留；部分板卡 PCIe 差分按自动网络名命名）
+        if "MINIPCIE" in val_u or ("PERN0" in sig and "PETP0" in sig and ("CLKREQ" in sig or "REFCLK" in sig)) or re.search(r"(?:^|[_\W])PE_(?:RX|TX)[NP]", sig):
+            return out("Mini PCIe 扩展槽", "other", "conn", "PCIe x1 + USB + SIM", 61)
+        # 3) TF / microSD 卡座（兼容 TF_CMD/TF_D0 与 CMD/DATA0 两种命名）
+        if (re.search(r"(?:^|[_\W])(?:TF_)?CMD(?:$|[_\W])", sig)
+                and re.search(r"(?:^|[_\W])(?:TF_)?CLK(?:$|[_\W])", sig)
+                and re.search(r"(?:^|[_\W])(?:TF_)?(?:D0|DATA0)(?:$|[_\W])", sig)):
+            return out("TF (microSD) 存储卡座", "other", "conn", "SDIO 4-bit + 插卡检测", 60)
+        # 4) SIM 卡接口（含外置 SIM 排座与卡座）
+        if "SIM_VPP" in sig or "SIM_PWR" in sig or ("VCC" in sig and "RESET" in sig and "VPP" in sig and "IO" in sig):
+            return out("SIM 卡接口", "other", "conn", "SIM 电源/时钟/数据/检测", 59)
+        # 5) 触摸屏 I2C 接口
+        if "TP_SDA" in sig or "TP_SCL" in sig or ("TOUCH" in sig and "SDA" in sig):
+            return out("电容触摸屏接口", "touch", "touch", "I2C 触摸 + 中断/复位", 74)
+        # 6) 耳机 / 麦克风音频口（词边界避免 PMIC 中的 MIC 误命中）
+        if re.search(r"(?:^|[_\W])(?:HP_MIC|HPOUT|EAR_L|EAR_R|HP_L|HP_R|MIC_IN|MIC_BIAS)(?:$|[_\W])", sig) or "AUDIO_1X1" in val_u:
+            return out("耳机/麦克风音频接口", "audio", "audio", "左右声道 + Mic + 插入检测", 66)
+        # 7) 喇叭功放输出
+        if re.search(r"OUT-LP|OUT-RP|SPK_|SPEAKER", sig) or re.search(r"NS4251|MAX98357|TAS25\d\d", adj_txt):
+            return out("喇叭音频输出接口", "audio", "audio", "左右声道差分功放输出", 65)
+        # 8) 可编程 GPIO 扩展排针
+        gpio_hits = re.findall(r"\bJ?GPIO_?(\d+)\b", sig)
+        if len(set(gpio_hits)) >= 3 or ("JGPIO_" in sig and "GPIO" in ref_u):
+            rails = [s for s in dict.fromkeys(nets) if re.search(r"\d+P\d|\d+V|\+?V\d", s.upper())]
+            gpio_tag = f"GPIO{gpio_hits[0]}~{gpio_hits[-1]}" if len(gpio_hits) >= 2 else "GPIO"
+            brief = f"{gpio_tag} + {'/'.join(rails[:3])}" if rails else f"{gpio_tag} 扩展"
+            return out("可编程 GPIO 扩展排针", "gpio", "panel", brief[:52], 56)
+        # 9) 自动开机 / PMIC 电源控制排针
+        if re.search(r"PMIC_.*(?:VDC|ON|EN)|AUTO_ON|PWRBTN|\bPWRBT\b", sig) or "AUTO_ON" in ref_u:
+            return out("自动开机/PMIC 电源控制排针", "power", "power", "系统待机供电 + PMIC 开机触发", 67)
+        # 10) 电源输出扩展座（如 24V 钱箱/打印供电）
+        vout = re.search(r"\+?V(\d+(?:P\d+)?)S?_(PRINTF|OUT|EXT)|DC_OUT", sig + " " + ref_u)
+        if vout:
+            volt = f"{vout.group(1).replace('P', '.')}V" if vout.lastindex and vout.group(1) else "DC"
+            net_name = next((s for s in nets if "PRINTF" in s.upper() or "OUT" in s.upper()), nets[0])
+            return out(f"{volt} 外设电源输出座", "power", "power", net_name, 64)
+        # 11) 电源输入扩展座
+        if "DCIN" in sig or "DC_IN" in ref_u:
+            return out("DC 电源输入扩展座", "power", "power", "DCIN 主电源输入", 63)
+        # 12) 显示面板/背光供电排针（LVDS/屏相关页、以电源网络为主且无数据/控制线）
+        if (("LVDS" in page_u or "PANEL" in page_u)
+                and sum(1 for n in nets if is_any_power_net(n)) >= 2
+                and not re.search(r"(?:^|[_\W])(?:SDA|SCL|TX|RX|DATA|CLK|INT|RST)(?:$|[_\W])", sig)):
+            return out("显示面板供电排针", "power", "power", "/".join(dict.fromkeys(nets))[:36], 62)
+        return None
 
     def get_interface_trace(self, schematic_path: str, interface_id: str) -> dict[str, Any]:
         board = self.load_schematic(schematic_path)
