@@ -1,0 +1,80 @@
+# NetTrace 跨平台兼容说明
+
+目标：**不改动 WorkBuddy 侧任何运行文件**（`bin/`、`ui/app.html`、`mcp.json`、`.codebuddy-plugin/`、`workbuddy/` 全部保持原样），只补充各平台的清单与配置适配层，保持既有功能完全一致。
+
+## 平台兼容矩阵
+
+| 平台 | 采用规范 | 入口文件 | 工具命名 | 优先级 |
+|---|---|---|---|---|
+| **DeepSeek Harness (DSH)** | ① 官方 `@deepseek-ai/dsh-mcp-client` 桥接（0.1.5-rc.1+）；② Agent Plugins 1.0 / dspack-loader；③ 原生 Skill 发现 | `deepseek/cordis.patch.yml`、`deepseek/package.json`、`plugin.json`、`com.deepseek.dsh/manifest.json` | `mcp__nettrace__*`、`mcp__universal_netlist__*`；dspack 路径保留原工具名 | **最高** |
+| **Cursor** | `.cursor/mcp.json` + `.cursor/skills/`；兼容 Agent Plugins 1.0 根 `plugin.json` | `plugin.json`、`platforms/install.py --target cursor` | `nettrace__*` / 原工具名 | 兼顾 |
+| **OpenAI Codex** | `~/.codex/config.toml` `[mcp_servers.*]` + `~/.agents/skills/` | `platforms/install.py --target codex` | `nettrace__*` / 原工具名 | 兼顾 |
+| **Google Antigravity** | `antigravity/plugin.json` + `antigravity/mcp_config.json` + `~/.gemini/config/skills/` | `antigravity/plugin.json` | `app__*` / `universal-netlist__*` | 兼顾 |
+| **WorkBuddy** | `.codebuddy-plugin/plugin.json` + `mcp.json` + 侧栏扩展 | `workbuddy/install.py` | `mcp__nettrace-app__*` | 不变 |
+
+## 为什么这样设计
+
+1. **DSH 优先走官方 MCP 桥**：DSH 0.1.5-rc.1 起提供 `@deepseek-ai/dsh-mcp-client`，通过 `cordis.patch.yml` 的 `insert` 直接把现有两个 stdio MCP server（`bin/nettrace_server.py` 与 `bin/universal_netlist_launcher.py`）注册为原生工具，无需重写 Cordis 插件、无需维护第二套分析逻辑。配置键遵循官方契约：`serverName`（`[A-Za-z0-9_-]{1,32}`）、`transport: stdio`、`command/args/env`、`toolCallTimeoutMs`、`reconnect.enabled`。
+2. **同时兼容 dspack-loader（Agent Plugins 1.0）**：仓库根已有 `plugin.json`（`$schema: https://agent-plugins.org/schemas/1.0.0/plugin.schema.json`）、`skills/nettrace/SKILL.md` 与 `mcp.json`，正是 DSH `dspack-loader` 与跨 Agent 插件的公共格式；DSH 专属能力放在 `com.deepseek.dsh/manifest.json`。
+3. **Skill 发现兼容**：`skills/nettrace/SKILL.md` 的 frontmatter 使用 `name: nettrace`（小写+连字符）与 `description`，符合 DSH 原生 Skill 规范；安装器将其复制到 `.dsh/skills/`（Rank 100/400）、`.agents/skills/`（Rank 200/500，Codex/Cursor/Claude/DSH 共用）、`.cursor/skills/`、`.gemini/config/skills/`。
+4. **其它平台只做路径解析**：原 `mcp.json` 使用 WorkBuddy 的 `${PLUGIN_ROOT}` / `${PLUGIN_DATA}` 占位符；`platforms/install.py` 将其解析为各平台可识别的绝对路径，幂等写入对应配置文件。
+
+## 安装方式
+
+### DeepSeek Harness（优先）
+
+```bash
+# 方式 A：官方 MCP 桥 + 原生 Skill（推荐，工具名 mcp__nettrace__*）
+python platforms/install.py --target dsh
+dsh plugin --profile web add @deepseek-ai/dsh-mcp-client
+# 重启 dsh 生效；也可直接安装目录：dsh plugin --profile web add <repo>/deepseek
+
+# 方式 B：dspack-loader（Agent Plugins 1.0，工具名保持原样）
+# 在 DSH 中先安装 github:techdomain-labs/dspack-loader，再 /dspack add <repo>
+```
+
+安装器会生成 `~/.dsh/nettrace/cordis.patch.yml`，并在 `~/.dsh/profiles/web/cordis.patch.yml` 存在时幂等合并 `# >>> nettrace:dsh` 标记块。若 DSH 版本低于 0.1.5-rc.1，只能用方式 B。
+
+### Cursor
+
+```bash
+python platforms/install.py --target cursor            # 全局 ~/.cursor/mcp.json
+python platforms/install.py --target cursor --project . # 项目级 .cursor/mcp.json + .cursor/skills/
+```
+
+### OpenAI Codex
+
+```bash
+python platforms/install.py --target codex
+# 幂等写入 ~/.codex/config.toml 的 [mcp_servers.nettrace] 与 [mcp_servers.universal-netlist]
+# 技能位于 ~/.agents/skills/nettrace/SKILL.md
+```
+
+### Antigravity
+
+```bash
+python platforms/install.py --target antigravity
+# 插件清单 antigravity/plugin.json + antigravity/mcp_config.json 由 Antigravity 加载器展开占位符
+```
+
+### 一键全部平台
+
+```bash
+python platforms/install.py            # 仅写配置，不改动插件运行代码
+python platforms/install.py --dry-run  # 预览将要写入的路径
+```
+
+## 保持功能不变的约束
+
+- 所有分析/服务端/UI 逻辑仍只存在于 `bin/` 与 `ui/app.html`，一处维护、全平台复用。
+- `platforms/install.py` 不联网、不写凭据、不删除既有配置；对 JSON / TOML / YAML 使用标记块或键值合并，重复执行结果一致。
+- 在 DSH 中调用工具时，AI 仍按 `skills/nettrace/SKILL.md` 的规范优先使用 `bsp_engineer_review` 与 `bsp_verify_history`；工具名前缀由桥接器自动加上 `mcp__nettrace__`。
+- WebUI 由 `bin/nettrace_server.py` 按需拉起（默认 `127.0.0.1:18765`），在支持 MCP Apps 的宿主（Cursor / WorkBuddy）可渲染交互面板；不支持的宿主仍可通过 MCP 文本/结构化结果正常使用全部分析能力。
+
+## 规范来源
+
+- DeepSeek Harness 官方：`deepseek-ai/deepseek-harness`；`@deepseek-ai/dsh-mcp-client`（0.1.5-rc.1+）；`dsh-package-manifest`（`dsh.manifestVersion: 1`、`dsh.bundle.patch`）。
+- Agent Plugins 1.0：`https://agent-plugins.org/schemas/1.0.0/plugin.schema.json`（`plugin.json` + `skills/` + `mcp.json` + `com.deepseek.dsh/`）。
+- Cursor MCP：`~/.cursor/mcp.json` / `.cursor/mcp.json`，支持 `${env:*}`、`${workspaceFolder}` 等插值。
+- Codex：`~/.codex/config.toml` `[mcp_servers.*]`，技能发现 `~/.agents/skills/`。
+- Antigravity：`~/.gemini/config/skills/`，插件清单 `antigravity/plugin.json`。

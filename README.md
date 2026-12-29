@@ -40,3 +40,14 @@ python NetTrace/workbuddy/install.py
 3. 点击「链路透视」即可打开面板；也可以在对话中拖入 `.DSN` 或说「用 NetTrace 分析 xxx.DSN」调用技能。
 
 适配细节与踩坑记录见 [docs/WORKBUDDY.md](docs/WORKBUDDY.md)。
+
+## 跨平台兼容（DeepSeek Harness 优先）
+
+在保持 WorkBuddy 功能完全不变的前提下，仓库同时提供 DeepSeek Harness（官方 MCP 桥 + Agent Plugins 1.0 + 原生 Skill）、Cursor、OpenAI Codex、Google Antigravity 的清单与配置适配：
+
+```bash
+python platforms/install.py --target dsh    # DeepSeek Harness（优先）
+python platforms/install.py --target all    # 全部平台，只写配置、不改动运行代码
+```
+
+工具与技能仍由同一套 `bin/` + `ui/app.html` 提供，一处维护、全平台复用。详见 [docs/CROSS_PLATFORM.md](docs/CROSS_PLATFORM.md)。

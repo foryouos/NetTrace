@@ -1,0 +1,39 @@
+# DeepSeek Harness (DSH) Cordis composition patch for NetTrace
+# Requires: dsh plugin --profile web add @deepseek-ai/dsh-mcp-client (>=0.1.5-rc.1)
+# Install:  python platforms/install.py --target dsh
+#   (installer replaces __PLUGIN_ROOT__ / __PLUGIN_DATA__ with absolute paths)
+#
+# Official bridge registers tools as mcp__<serverName>__<toolName>, e.g.
+# mcp__nettrace__open_nettrace, mcp__nettrace__bsp_engineer_review,
+# mcp__nettrace__bsp_verify_history, mcp__universal_netlist__query_component.
+- insert:
+    - id: mcp-nettrace
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: nettrace
+        transport: stdio
+        command: python
+        args:
+          - '__PLUGIN_ROOT__/bin/nettrace_server.py'
+          - '--data-dir'
+          - '__PLUGIN_DATA__'
+        env:
+          UNIVERSAL_NETLIST_CACHE: '1'
+          PYTHONUTF8: '1'
+        toolCallTimeoutMs: 120000
+        reconnect:
+          enabled: true
+    - id: mcp-universal-netlist
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: universal_netlist
+        transport: stdio
+        command: python
+        args:
+          - '__PLUGIN_ROOT__/bin/universal_netlist_launcher.py'
+        env:
+          UNIVERSAL_NETLIST_CACHE: '1'
+          PYTHONUTF8: '1'
+        toolCallTimeoutMs: 120000
+        reconnect:
+          enabled: true

@@ -1,0 +1,28 @@
+{
+  "name": "dsh-nettrace",
+  "version": "1.1.2",
+  "private": true,
+  "type": "module",
+  "description": "DeepSeek Harness (DSH) bundle for NetTrace: mounts the existing stdio MCP servers via the official @deepseek-ai/dsh-mcp-client bridge.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.19",
+    "python": ">=3.10"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "files": [
+    "cordis.patch.yml",
+    "package.json"
+  ],
+  "peerDependencies": {
+    "@deepseek-ai/dsh-mcp-client": ">=0.1.5-rc.1"
+  }
+}
