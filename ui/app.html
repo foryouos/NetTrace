@@ -1002,9 +1002,17 @@ function cS(){let e=x.mcpStatus?.connected,j=x.job,p=j?Math.max(0,Math.min(100,M
   `</aside>`;
 }
 function Qe(e=!1){let t=document.getElementById("app-root");if(!t)return;
-const _scKeys=[".nt-sidebar",".nt-agent-body",".nt-history-list",".nt-history-side",".nt-update-commits"],_sc={};
-for(const k of _scKeys){let el=t.querySelector(k);if(el)_sc[k]=el.scrollTop}
-const _restoreScroll=()=>{for(const k in _sc){let el=t.querySelector(k);if(el)el.scrollTop=_sc[k]}};
+const _sc=[];
+for(const el of t.querySelectorAll("*")){
+ let ov=getComputedStyle(el).overflowY;
+ if((ov==="auto"||ov==="scroll")&&el.scrollTop>0){
+  let sel=el.id?"#"+el.id:(String(el.className||"").trim().split(/\s+/)[0]?"."+String(el.className).trim().split(/\s+/)[0]:"");
+  if(!sel)continue;
+  let all=t.querySelectorAll(sel),idx=Array.prototype.indexOf.call(all,el);
+  _sc.push([sel,idx,el.scrollTop]);
+ }
+}
+const _restoreScroll=()=>{for(const [sel,idx,st] of _sc){let all=t.querySelectorAll(sel);if(all[idx])all[idx].scrollTop=st}};
 if(!x.board){t.innerHTML=cS(),uS(),_restoreScroll();return}let i=x.board,n=x.activeTrace,o=(i.interfaces||[]).filter(a=>{if(!x.searchQuery)return!0;let l=x.searchQuery.toLowerCase();return`${a.id} ${a.name} ${a.subtitle}`.toLowerCase().includes(l)}),r=n?.gpioSummary||[];t.innerHTML=`
     <header class="nt-topbar">
       <div class="nt-brand-group">
