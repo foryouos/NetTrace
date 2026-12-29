@@ -64,6 +64,20 @@ python platforms/install.py            # 仅写配置，不改动插件运行代
 python platforms/install.py --dry-run  # 预览将要写入的路径
 ```
 
+## 更新检查（方案 A：检查 + 确认拉取）
+
+所有平台统一「只检查、不擅自改代码；确认后才拉取」：
+
+| 平台 | 检查 | 确认拉取 | 生效方式 |
+|---|---|---|---|
+| WorkBuddy | 顶栏「检查更新」徽章（自动检查一次，30 分钟缓存），或 `app_check_update` | 弹窗「确认拉取并同步」→ `app_apply_update` | 后端自动同步 `plugins/cache/.../1.1.2`，重启 WorkBuddy / 18765 服务与 MCP 进程 |
+| DeepSeek Harness / Cursor / Codex / Antigravity | `python platforms/install.py --check-update` | `python platforms/install.py --apply-update --yes` | 拉取后自动刷新所选平台技能与 MCP 配置；DSH 重启 `dsh`，Cursor/Codex 重启宿主 |
+
+安全约束：
+- 检查阶段执行 `git fetch origin main --prune`，只读远端引用，不改工作区。
+- 拉取阶段仅执行 `git pull --ff-only origin main`；工作区有未提交改动（`git status --porcelain` 非空）时直接拒绝，绝不自动 stash / merge / rebase。
+- `app_apply_update` 与 `--apply-update --yes` 都属于**用户显式确认**操作；AI 不得在未获主人确认时调用。
+
 ## 保持功能不变的约束
 
 - 所有分析/服务端/UI 逻辑仍只存在于 `bin/` 与 `ui/app.html`，一处维护、全平台复用。

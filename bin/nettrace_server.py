@@ -55,6 +55,7 @@ class NetTraceEngine:
         self.current_interface_id: str | None = None
         self.agent_open = False
         self.history_verify = None
+        self._update_cache = None
         # 从磁盘恢复上次会话（即使服务随 WorkBuddy 重启，重新打开也能回到原图）
         try:
             if self.session_file.is_file():
@@ -342,6 +343,168 @@ class NetTraceEngine:
         with self._build_lock:
             return self._build_ui_state_inner(dsn_path=dsn_path, interface_id=interface_id)
 
+    # ------------------------------------------------------------------
+    # Update check & confirmed pull (Plan A: never pull without confirmation)
+    # ------------------------------------------------------------------
+    def _find_git_repo(self) -> Path | None:
+        candidates = [
+            PLUGIN_ROOT,
+            Path.home() / ".workbuddy" / "plugins" / "marketplaces" / "workbuddy-plugins-local" / "nettrace",
+        ]
+        for c in candidates:
+            try:
+                if (c / ".git").exists():
+                    return c.resolve()
+            except Exception:
+                pass
+        try:
+            r = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=str(PLUGIN_ROOT),
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8)
+            if r.returncode == 0 and r.stdout.strip():
+                return Path(r.stdout.strip()).resolve()
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _git(cwd: Path, *args: str, timeout: int = 20) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=timeout)
+
+    def _cache_sync_status(self, repo: Path | None) -> dict[str, Any]:
+        files = [
+            "bin/analyzer.py", "bin/nettrace_server.py", "ui/app.html",
+            "skills/nettrace/SKILL.md", "plugin.json", "com.deepseek.dsh/manifest.json",
+            "deepseek/cordis.patch.yml", "platforms/install.py",
+        ]
+        mismatched = []
+        checked = 0
+        if repo:
+            import hashlib
+            for rel in files:
+                a, b = repo / rel, PLUGIN_ROOT / rel
+                if a.is_file() and b.is_file():
+                    checked += 1
+                    ha = hashlib.sha256(a.read_bytes()).hexdigest()
+                    hb = hashlib.sha256(b.read_bytes()).hexdigest()
+                    if ha != hb:
+                        mismatched.append(rel)
+        return {
+            "synced": bool(checked) and not mismatched,
+            "checkedFiles": checked,
+            "mismatched": mismatched,
+            "runningFrom": "cache" if "cache" in PLUGIN_ROOT.parts else "source",
+        }
+
+    def _update_info_snapshot(self) -> dict[str, Any]:
+        cached = getattr(self, "_update_cache", None)
+        if cached and cached.get("info"):
+            return {**cached["info"], "cached": True}
+        repo = self._find_git_repo()
+        manifest = PLUGIN_ROOT / ".codebuddy-plugin" / "plugin.json"
+        version = "unknown"
+        if manifest.is_file():
+            try:
+                version = json.loads(manifest.read_text(encoding="utf-8")).get("version", "unknown")
+            except Exception:
+                pass
+        return {
+            "status": "unchecked", "version": version, "checkedAt": None,
+            "repo": str(repo) if repo else None, "behind": None, "commits": [],
+            "cacheSync": self._cache_sync_status(repo), "cached": False,
+        }
+
+    def check_update(self, force: bool = False) -> dict[str, Any]:
+        now = time.time()
+        cached = getattr(self, "_update_cache", None)
+        if not force and cached and now - float(cached.get("at", 0)) < 1800:
+            return {**cached["info"], "cached": True}
+        repo = self._find_git_repo()
+        base = self._update_info_snapshot()
+        info = {k: v for k, v in base.items() if k != "cached"}
+        info["checkedAt"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        info["cached"] = False
+        if not repo:
+            info.update({"status": "no_git", "hint": "当前运行目录非 Git 仓库，无法自动检查更新；请在源仓库执行 git pull。"})
+            self._update_cache = {"at": now, "info": info}
+            return info
+        info["repo"] = str(repo)
+        try:
+            head = self._git(repo, "rev-parse", "--short", "HEAD")
+            branch = self._git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+            dirty = self._git(repo, "status", "--porcelain")
+            info["localHead"] = head.stdout.strip() if head.returncode == 0 else None
+            info["branch"] = branch.stdout.strip() if branch.returncode == 0 else None
+            fetch = self._git(repo, "fetch", "origin", "main", "--prune", timeout=25)
+            if fetch.returncode != 0:
+                info.update({"status": "error", "error": (fetch.stderr or fetch.stdout).strip()[:400],
+                             "hint": "无法访问远端 origin/main；请检查网络或 Git 凭证后重试。"})
+                self._update_cache = {"at": now, "info": info}
+                return info
+            rem = self._git(repo, "rev-parse", "--short", "origin/main")
+            cnt = self._git(repo, "rev-list", "--count", "HEAD..origin/main")
+            log = self._git(repo, "log", "--oneline", "HEAD..origin/main", "-n", "12")
+            info["remoteHead"] = rem.stdout.strip() if rem.returncode == 0 else None
+            info["behind"] = int(cnt.stdout.strip()) if cnt.returncode == 0 and cnt.stdout.strip().isdigit() else 0
+            info["commits"] = [l.strip() for l in log.stdout.splitlines() if l.strip()] if log.returncode == 0 else []
+            if dirty.stdout.strip():
+                info.update({"status": "dirty", "dirtyCount": len(dirty.stdout.splitlines()),
+                             "hint": "工作区有未提交改动，为保护本地修改已禁止自动拉取；请先 commit/stash 后再确认更新。"})
+            elif info["behind"] > 0:
+                info.update({"status": "update_available",
+                             "hint": "点击「确认拉取并同步」将执行 git pull --ff-only origin main 并同步运行缓存；生效需重启 WorkBuddy / 后台服务。"})
+            else:
+                info.update({"status": "up_to_date", "hint": "本地与 origin/main 一致，无需更新。"})
+        except Exception as exc:
+            info.update({"status": "error", "error": str(exc)[:400],
+                         "hint": "检查更新异常，请稍后重试或手工执行 git fetch。"})
+        info["cacheSync"] = self._cache_sync_status(repo)
+        self._update_cache = {"at": now, "info": info}
+        return info
+
+    def apply_update(self) -> dict[str, Any]:
+        import shutil
+
+        info = self.check_update(force=True)
+        repo = Path(info["repo"]) if info.get("repo") else None
+        if info.get("status") == "no_git" or repo is None:
+            return {"ok": False, "reason": "no_git", "message": "非 Git 仓库，无法自动拉取。", "updateInfo": info}
+        if info.get("status") == "dirty":
+            return {"ok": False, "reason": "dirty", "message": "工作区不干净，请手工 commit/stash 后再更新。", "updateInfo": info}
+        if info.get("status") == "error" and info.get("behind") is None:
+            return {"ok": False, "reason": "fetch_failed", "message": info.get("error") or "fetch 失败", "updateInfo": info}
+        if not info.get("behind"):
+            return {"ok": True, "reason": "already_up_to_date", "message": "已是最新版本，无需拉取。", "updateInfo": info}
+        try:
+            pull = self._git(repo, "pull", "--ff-only", "origin", "main", timeout=90)
+        except Exception as exc:
+            return {"ok": False, "reason": "pull_failed", "message": str(exc)[:400], "updateInfo": info}
+        if pull.returncode != 0:
+            return {"ok": False, "reason": "pull_failed",
+                    "message": (pull.stderr or pull.stdout).strip()[:600], "updateInfo": info}
+        # 同步 WorkBuddy 运行缓存（如当前从 cache 运行）
+        target = PLUGIN_ROOT
+        cache_root = Path.home() / ".workbuddy" / "plugins" / "cache" / "workbuddy-plugins-local" / "nettrace"
+        if repo.resolve() != PLUGIN_ROOT.resolve() and cache_root.is_dir():
+            cands = [d for d in cache_root.iterdir() if d.is_dir()]
+            if cands:
+                target = max(cands, key=lambda d: d.stat().st_mtime)
+        if target.resolve() != repo.resolve():
+            shutil.copytree(repo, target, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "*.log", ".DS_Store"))
+        sync = self._cache_sync_status(repo)
+        head = self._git(repo, "rev-parse", "--short", "HEAD")
+        self._update_cache = None
+        return {
+            "ok": True, "reason": "updated",
+            "before": info.get("localHead"), "after": head.stdout.strip() if head.returncode == 0 else None,
+            "cacheSynced": sync["synced"], "cacheTarget": str(target),
+            "restartRequired": True,
+            "message": "已拉取最新代码并同步运行缓存；请重启 WorkBuddy（或重启后台 18765 服务与 MCP 进程）以加载新代码。",
+            "platformCommand": "python platforms/install.py --target all",
+            "updateInfo": self.check_update(force=True),
+        }
+
     def verify_history_trace(self, dsn_path: str, interface_id: str) -> dict[str, Any]:
         """BSP Agent 二次确认：对缓存网表重新解析并与首次链路结论逐项比对。"""
         import hashlib
@@ -480,6 +643,7 @@ class NetTraceEngine:
                 for r in recent
             ],
             "historyVerify": getattr(self, "history_verify", None),
+            "updateInfo": self._update_info_snapshot(),
             "board": board_summary,
             "selectedInterfaceId": self.current_interface_id,
             "activeTrace": active_trace,
@@ -605,6 +769,23 @@ def build_tool_definitions() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "app_check_update",
+            "title": "检查 NetTrace 插件更新",
+            "description": "通过 git fetch 检查源仓库 origin/main 是否有新版本，返回工作区状态、落后提交数、最近提交摘要与运行缓存同步状态（30 分钟内结果缓存，force=true 可强制检查）。只检查不修改本地代码。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"force": {"type": "boolean", "description": "是否跳过 30 分钟缓存立即检查"}},
+            },
+            "_meta": app_only_meta,
+        },
+        {
+            "name": "app_apply_update",
+            "title": "确认后拉取 NetTrace 插件更新并同步缓存",
+            "description": "仅在用户明确确认后调用：执行 git pull --ff-only origin main（工作区不干净时拒绝），随后同步 WorkBuddy 运行缓存并返回需重启提示；跨平台配置由 platforms/install.py 刷新。",
+            "inputSchema": {"type": "object", "properties": {}},
+            "_meta": app_only_meta,
+        },
+        {
             "name": "app_get_state",
             "title": "Get NetTrace UI State",
             "description": "Fetch current MCP status, recent schematics, and active trace for the NetTrace WebUI.",
@@ -690,6 +871,43 @@ def _state_summary_text(state: dict[str, Any]) -> str:
     if job and job.get("status") == "error":
         return f"解析失败：{job.get('error')}"
     return "NetTrace 原理图链路透视面板已就绪，请拖入 .DSN 原理图文件。"
+
+
+def _update_text(info: dict[str, Any]) -> str:
+    st = info.get("status")
+    label = {
+        "up_to_date": "✅ 已是最新版本",
+        "update_available": f"🟢 发现新版本（落后 {info.get('behind')} 个提交）",
+        "dirty": "⚠ 工作区有未提交改动，已跳过拉取",
+        "no_git": "ⓘ 当前运行目录不是 Git 仓库",
+        "error": "⚠ 检查更新失败",
+        "unchecked": "ⓘ 尚未检查更新",
+    }.get(st, st)
+    lines = [f"# NetTrace 更新检查 · {label}", "",
+             f"- 分支：{info.get('branch') or '-'} · 本地 HEAD：{info.get('localHead') or '-'}",
+             f"- 远端 HEAD：{info.get('remoteHead') or '-'} · 检查时间：{info.get('checkedAt') or '-'}",
+             f"- 运行缓存同步：{'一致' if (info.get('cacheSync') or {}).get('synced') else '不一致'}（{info.get('cacheSync', {}).get('runningFrom', '-')}）"]
+    if info.get("error"):
+        lines.append(f"- 错误：{info['error']}")
+    commits = info.get("commits") or []
+    if commits:
+        lines += ["", "## 远端新增提交"]
+        lines += [f"- {c}" for c in commits[:12]]
+    if info.get("hint"):
+        lines += ["", info["hint"]]
+    return "\n".join(lines)
+
+
+def _update_apply_text(res: dict[str, Any]) -> str:
+    if not res.get("ok"):
+        return f"# NetTrace 更新未执行\n\n原因：{res.get('reason')}\n\n{res.get('message') or ''}"
+    return (
+        "# NetTrace 更新完成\n\n"
+        f"- 提交：{res.get('before')} → {res.get('after')}\n"
+        f"- 运行缓存同步：{'一致' if res.get('cacheSynced') else '需手工同步'}\n"
+        f"- 重启提示：{res.get('message')}\n"
+        f"- 其它平台：{res.get('platformCommand')}"
+    )
 
 
 def _history_verify_markdown(v: dict[str, Any]) -> str:
@@ -783,6 +1001,20 @@ def dispatch_tool_call(engine: NetTraceEngine, name: str, args: dict[str, Any]) 
         return {
             "content": [{"type": "text", "text": _state_summary_text(state)}],
             "structuredContent": state,
+        }
+
+    if name == "app_check_update":
+        info = engine.check_update(force=bool(args.get("force")))
+        return {
+            "content": [{"type": "text", "text": _update_text(info)}],
+            "structuredContent": {"updateInfo": info},
+        }
+
+    if name == "app_apply_update":
+        result = engine.apply_update()
+        return {
+            "content": [{"type": "text", "text": _update_apply_text(result)}],
+            "structuredContent": {"updateResult": result},
         }
 
     if name == "app_get_state":
@@ -939,7 +1171,7 @@ def run_mcp_stdio_loop(engine: NetTraceEngine) -> None:
                 t_name = params.get("name", "")
                 t_args = params.get("arguments") or {}
                 result = None
-                if t_name == "open_nettrace" or t_name.startswith("app_") or t_name in ("analyze_dsn_interfaces", "trace_interface_chain", "bsp_engineer_review", "bsp_verify_history"):
+                if t_name == "open_nettrace" or t_name.startswith("app_") or t_name in ("analyze_dsn_interfaces", "trace_interface_chain", "bsp_engineer_review", "bsp_verify_history", "app_check_update", "app_apply_update"):
                     result = proxy_to_http_backend(t_name, t_args, engine.data_dir)
                 if result is None:
                     result = dispatch_tool_call(engine, t_name, t_args)

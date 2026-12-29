@@ -25,7 +25,12 @@ description: 打开并使用 NetTrace 原理图链路透视插件分析 Cadence 
      面板内点击「特别注意」卡片会同时高亮画布上对应 lane 与器件；回答时优先引用 Agent 给出的分级结论与动作，不要只罗列网络名。
    - **历史二次查看与二次确认（必须）**：用户从顶栏「更换文件」旁的「历史记录 ▾」下拉重新打开既往原理图时，先按缓存加载（`app_load_dsn`），随后**必须调用 `bsp_verify_history`（参数 `dsn_path` + `interface_id`）**让 BSP 工程师 Agent 对历史数据做二次确认：从缓存网表重新解析链路，逐项比对控制脚、转换芯片、接口/上游链路、ERC 与特别注意项；一致则给出「二次确认通过」结论，发现差异则以最新结果刷新当前视图并在回答中说明变化。不得仅凭旧缓存直接下结论。
 
-3. **面向软件工程师的关键输出规范**：
+3. **插件更新检查（方案 A）**：
+   - 当用户问「插件有没有新版本 / 是否需要更新」时，调用 `app_check_update`（只读 `git fetch`，30 分钟缓存；`force=true` 强制检查），并汇报落后提交数、工作区是否干净、运行缓存同步状态。
+   - **必须在用户明确确认后**才可调用 `app_apply_update`（仅执行 `git pull --ff-only origin main` 并同步运行缓存；工作区脏时拒绝）；禁止擅自拉取或重启后台服务。
+   - 其它平台（DeepSeek Harness / Cursor / Codex / Antigravity）使用 `python platforms/install.py --check-update` 与 `--apply-update --yes`，详见 `docs/CROSS_PLATFORM.md`。
+
+4. **面向软件工程师的关键输出规范**：
    - 明确列出每个控制信号的 **SoC GPIO 编号、Ball 脚位号、网络名、有效电平极性**（注意区分单级 NMOS 反相与双级 NMOS 同相电平转换）。
    - 对显示接口明确标注 **屏供电（如 3.3V 负载开关及使能 GPIO）、桥片供电（如 1.8V LDO 及使能 GPIO）、背光供电电压/保险丝/升压芯片、背光使能 `BL_EN` GPIO、背光调光 `PWM` 通道**。
    - 对检出的 **ERC 与连接风险**（差分 P/N 极性反接、ESD 或芯片未接地 `NC`、单端死网 `single_pin`、符号无网表引脚、非标高压复用）给出清晰的软件/硬件排查建议。

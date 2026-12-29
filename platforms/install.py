@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -152,15 +153,81 @@ def install_antigravity(home: Path, dry: bool) -> None:
     print(f"  插件原生清单：{pstr(ROOT / 'antigravity' / 'plugin.json')} + mcp_config.json")
 
 
+def _git(*args: str, timeout: int = 25) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=str(ROOT), capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", timeout=timeout)
+
+
+def _repo_ok() -> bool:
+    return (ROOT / ".git").exists()
+
+
+def check_update(force: bool = False) -> dict:
+    """与 WorkBuddy WebUI 同策略：只 fetch/比对，不改本地代码。"""
+    if not _repo_ok():
+        return {"status": "no_git", "hint": "当前目录不是 Git 仓库。"}
+    dirty = _git("status", "--porcelain")
+    head = _git("rev-parse", "--short", "HEAD").stdout.strip()
+    branch = _git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    fetch = _git("fetch", "origin", "main", "--prune", timeout=30)
+    if fetch.returncode != 0:
+        return {"status": "error", "error": (fetch.stderr or fetch.stdout).strip()[:300],
+                "branch": branch, "localHead": head}
+    rem = _git("rev-parse", "--short", "origin/main").stdout.strip()
+    cnt = _git("rev-list", "--count", "HEAD..origin/main").stdout.strip()
+    behind = int(cnt) if cnt.isdigit() else 0
+    log = _git("log", "--oneline", "HEAD..origin/main", "-n", "12").stdout.strip()
+    if dirty.stdout.strip():
+        status = "dirty"
+    elif behind > 0:
+        status = "update_available"
+    else:
+        status = "up_to_date"
+    return {"status": status, "branch": branch, "localHead": head, "remoteHead": rem,
+            "behind": behind, "commits": [l for l in log.splitlines() if l]}
+
+
+def apply_update() -> dict:
+    """显式确认后执行 --ff-only 拉取，并刷新各平台技能与 MCP 配置。"""
+    info = check_update()
+    if info["status"] in ("no_git", "error", "dirty"):
+        return {"ok": False, "reason": info["status"], "info": info}
+    if info["behind"] == 0:
+        return {"ok": True, "reason": "already_up_to_date", "info": info}
+    pull = _git("pull", "--ff-only", "origin", "main", timeout=90)
+    if pull.returncode != 0:
+        return {"ok": False, "reason": "pull_failed", "error": (pull.stderr or pull.stdout).strip()[:400], "info": info}
+    return {"ok": True, "reason": "updated", "before": info["localHead"],
+            "after": _git("rev-parse", "--short", "HEAD").stdout.strip(), "info": info}
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="NetTrace 跨平台安装器")
+    ap = argparse.ArgumentParser(description="NetTrace 跨平台安装器 / 更新检查")
     ap.add_argument("--target", choices=(*TARGETS, "all"), default="all")
     ap.add_argument("--home", type=Path, default=Path.home(), help="用户主目录（默认 ~）")
     ap.add_argument("--project", type=Path, default=None, help="项目目录（写入项目级 skill/MCP）")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--check-update", action="store_true", help="只检查 Git 远端是否有新版本，不修改本地")
+    ap.add_argument("--apply-update", action="store_true", help="确认后拉取 --ff-only 并刷新各平台配置")
+    ap.add_argument("--yes", action="store_true", help="与 --apply-update 配合，表示已确认拉取")
     args = ap.parse_args()
     assert SKILL_SRC.is_file(), f"missing {SKILL_SRC}"
     assert PATCH_SRC.is_file(), f"missing {PATCH_SRC}"
+
+    if args.check_update:
+        info = check_update()
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return
+    if args.apply_update:
+        if not args.yes:
+            raise SystemExit("必须先加 --yes 表示确认拉取（例如 python platforms/install.py --apply-update --yes）")
+        res = apply_update()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if not res.get("ok"):
+            return
+        if res["reason"] == "already_up_to_date":
+            return
+
     chosen = TARGETS if args.target == "all" else (args.target,)
     dispatch = {
         "dsh": lambda: install_dsh(args.home, args.project, args.dry_run),
@@ -170,6 +237,8 @@ def main() -> None:
     }
     for t in chosen:
         dispatch[t]()
+    if args.apply_update:
+        print("更新完成。DSH 需重启 dsh；Cursor/Codex 需重启宿主；WorkBuddy 运行缓存由服务端同步并重启 18765 生效。")
     print("完成。WorkBuddy 侧文件未改动，功能保持原样。")
 
 
