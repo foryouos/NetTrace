@@ -209,4 +209,4 @@ because strictMcpConfig is enabled`。桌面端所有会话都走 strict 模式�
 3. 左侧「发现 → 自定义菜单」出现「NetTrace 原理图透视」，拖到左侧栏后点击可加载界面。
 4. 新会话里工具列表包含 `mcp__app__open_nettrace` 等 11 个工具（含 `bsp_engineer_review`、`bsp_verify_history`）。
 5. 打开接口后，顶栏出现「BSP 工程师 Agent」按钮，点击展开右侧审图面板（`app_get_state` 返回 `agentOpen: true`）。
-6. 顶栏「更换文件」旁出现「历史记录 ▾」下拉按钮，点击展开历史项；选中后 `bsp_verify_history` 复核并输出二次确认卡片。
+6. 首次进入页面右侧显示「历史上传记录」面板；打开文件后顶栏「更换文件」旁出现「历史记录 ▾」下拉按钮，点击展开历史项；选中后 `bsp_verify_history` 复核并输出二次确认卡片。

@@ -383,6 +383,22 @@ html, body, #app-root {
 .nt-verify-desc{font-size:9.8px;line-height:15px;color:#334155;margin-top:3px}
 .nt-verify-scope{font-size:9px;color:#64748b;margin-top:4px;font-family:ui-monospace,Consolas,monospace}
 .nt-verify-diffs{margin-top:5px;padding-top:5px;border-top:1px dashed #cbd5e1;font-size:9.2px;line-height:14px;color:#92400e}
+
+/* Welcome screen right-side upload history */
+.nt-empty-page { align-items:center; justify-content:center; gap:22px; padding:24px 30px; }
+.nt-empty-main { flex:1; min-width:0; display:flex; align-items:center; justify-content:center; }
+.nt-empty-card { max-width:480px; }
+.nt-history-side { width:360px; flex:none; max-height:calc(100vh - 56px); overflow:auto; background:#ffffff; border:1px solid #e2e8f0; border-radius:12px; padding:16px 12px; box-shadow:0 6px 20px rgba(15,23,42,.05); text-align:left; }
+.nt-history-side-hdr { display:flex; align-items:center; justify-content:space-between; font-size:14px; font-weight:800; color:#0f172a; padding:0 4px; }
+.nt-history-side-count { font-size:11px; font-weight:700; color:#2563eb; background:#eff6ff; padding:2px 8px; border-radius:999px; }
+.nt-history-side-sub { font-size:10.5px; color:#64748b; line-height:16px; padding:6px 4px 10px; border-bottom:1px solid #f1f5f9; margin-bottom:10px; }
+.nt-history-side-list { display:flex; flex-direction:column; gap:7px; }
+.nt-history-side .nt-history-item { padding:9px 9px; }
+.nt-history-side .nt-history-name { font-size:12px; }
+.nt-history-side .nt-history-info { font-size:10px; }
+.nt-history-side-empty { font-size:11.5px; color:#94a3b8; text-align:center; padding:28px 8px; }
+@media (max-width:1100px){ .nt-history-side { width:300px; } }
+@media (max-width:860px){ .nt-empty-page { flex-direction:column; overflow:auto; } .nt-history-side { width:100%; max-height:none; } }
 </style>
 </head>
 <body>
@@ -808,6 +824,17 @@ return `<div class="nt-verify-card ${$(v.status)}"><div class="nt-verify-top"><s
 (v.diffCount?`<div class="nt-verify-diffs">${(v.differences||[]).slice(0,5).map(d=>`· [${$(d.kind)}] ${$(d.area)}：${$(ge(d.text,42))}`).join("<br/>")}</div>`:"")+
 `</div>`;
 }
+function NT_HIST_SIDE_HTML(){
+const list=x.recentFiles||[];
+return `<div class="nt-history-side" id="nt-history-side">`+
+`<div class="nt-history-side-hdr"><span>历史上传记录</span><span class="nt-history-side-count">${list.length} 条</span></div>`+
+`<div class="nt-history-side-sub">点击历史原理图二次查看，BSP Agent 自动复核</div>`+
+(list.length?`<div class="nt-history-side-list">`+list.map((h,i)=>`<div class="nt-history-item ${h.isCurrent?"active":""}" data-history-path="${$(h.path)}" title="${$(h.path)}">`+
+`<span class="nt-history-idx">${i+1}</span><div class="nt-history-meta"><div class="nt-history-name">${$(ge(h.name,36))}</div>`+
+`<div class="nt-history-info">${$(h.mtime||"")}${h.sizeKB?" · "+h.sizeKB+"KB":""}${h.cached?" · 缓存":" · 需解析"}</div></div>`+
+`<span class="nt-history-go">查看 ›</span></div>`).join("")+`</div>`:`<div class="nt-history-side-empty">暂无历史上传记录</div>`)+
+`</div>`;
+}
 async function NT_HISTORY(path){
 if(!path)return;
 x.historyOpen=false;
@@ -828,6 +855,7 @@ jt(await Ri("app_get_state",{}));
 function cS(){let e=x.mcpStatus?.connected,j=x.job,p=j?Math.max(0,Math.min(100,Math.round(j.progress||0))):0;return`
     <div class="nt-empty-page" id="dsn-dropzone">
       <input type="file" id="dsn-file-input" accept=".dsn,.DSN,.PrjPcb,.kicad_pro,.kicad_sch,.json" style="display:none"/>
+      <div class="nt-empty-main">
       <div class="nt-empty-card">
         <div class="nt-empty-icon">
           <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="#2563eb" stroke-width="2">
@@ -843,13 +871,14 @@ function cS(){let e=x.mcpStatus?.connected,j=x.job,p=j?Math.max(0,Math.min(100,M
           <button class="nt-primary-btn" id="btn-pick-file" type="button">\u9009\u62E9\u672C\u5730 .DSN \u6587\u4EF6</button>
           <button class="nt-secondary-btn" id="btn-input-path" type="button">\u8F93\u5165\u6587\u4EF6\u8DEF\u5F84</button>
         </div>
-        ${NT_HIST_HTML()}
         <div class="nt-empty-foot">
           <span class="nt-status-dot ${e?"ok":""}"></span>
           <span>universal-netlist MCP ${e?"\u5DF2\u5C31\u7EEA":"\u8FDE\u63A5\u4E2D"} \xB7 \u652F\u6301 OrCAD (.DSN) / Altium / KiCad</span>
         </div>
         ${x.error?`<div class="nt-inline-err">${$(x.error)}</div>`:""}
       </div>
+      </div>
+      ${NT_HIST_SIDE_HTML()}
     </div>
   `}function BSP(tr){
   const r=tr&&tr.bspReview;
@@ -1006,7 +1035,7 @@ function Qe(e=!1){let t=document.getElementById("app-root");if(!t)return;if(!x.b
       </main>
       ${x.agentOpen&&n?BSP(n):""}
     </div>
-  `,dS(),e&&requestAnimationFrame(()=>Vd())}async function Fd(e){if(!e)return;try{let t=await e.arrayBuffer(),i=new Uint8Array(t),n=384*1024,o=Math.max(1,Math.ceil(i.length/n)),r=`up_${Date.now()}_${Math.random().toString(36).slice(2,7)}`,g=null;for(let a=0;a<o;a++){x.uploadingText=`正在上传 ${e.name} (${Math.round((a+1)/o*100)}%)...`,Qe(!1);let l=i.subarray(a*n,Math.min(i.length,(a+1)*n)),c="",d=32768;for(let m=0;m<l.length;m+=d)c+=String.fromCharCode.apply(null,l.subarray(m,m+d));let h=btoa(c);g=await Ri("app_upload_dsn_chunk",{upload_id:r,filename:e.name,chunk_index:a,total_chunks:o,data_b64:h});if(!g||!g.uploading)break}if(g&&(g.job||g.board)){x.uploadingText=null,jt(g);return}x.uploadingText=null,Qe(!1)}catch(err){x.uploadingText=null,x.error="上传失败："+((err&&err.message)||err),Qe(!1)}}function Wd(){let e=document.getElementById("dsn-dropzone"),t=document.getElementById("dsn-file-input");!e||!t||(t.onchange=i=>{i.target.files?.[0]&&Fd(i.target.files[0])},e.ondragover=i=>{i.preventDefault(),e.classList.add("drag-over")},e.ondragleave=()=>e.classList.remove("drag-over"),e.ondrop=i=>{i.preventDefault(),e.classList.remove("drag-over"),i.dataTransfer?.files?.[0]&&Fd(i.dataTransfer.files[0])})}function uS(){Wd();let e=document.getElementById("dsn-dropzone"),t=document.getElementById("dsn-file-input"),i=document.getElementById("btn-pick-file"),n=document.getElementById("btn-input-path");i&&t&&(i.onclick=o=>{o.stopPropagation(),t.click()}),e&&t&&(e.onclick=o=>{o.target.closest("button")||t.click()}),n&&(n.onclick=async o=>{o.stopPropagation();let r=window.prompt("\u8BF7\u8F93\u5165\u672C\u5730\u539F\u7406\u56FE (.DSN / .PrjPcb / .kicad_sch) \u8DEF\u5F84\uFF1A","");if(r&&r.trim()){x.uploadingText="\u6B63\u5728\u89E3\u6790\u539F\u7406\u56FE...",Qe(!1);let a=await Ri("app_load_dsn",{dsn_path:r.trim()});x.uploadingText=null,jt(a)}})}function dS(){Wd();let e=document.getElementById("dsn-dropzone"),t=document.getElementById("dsn-file-input");e&&t&&(e.onclick=ev=>{if(ev.target&&ev.target.closest&&ev.target.closest("[data-history-path]"))return;t.click()});
+  `,dS(),e&&requestAnimationFrame(()=>Vd())}async function Fd(e){if(!e)return;try{let t=await e.arrayBuffer(),i=new Uint8Array(t),n=384*1024,o=Math.max(1,Math.ceil(i.length/n)),r=`up_${Date.now()}_${Math.random().toString(36).slice(2,7)}`,g=null;for(let a=0;a<o;a++){x.uploadingText=`正在上传 ${e.name} (${Math.round((a+1)/o*100)}%)...`,Qe(!1);let l=i.subarray(a*n,Math.min(i.length,(a+1)*n)),c="",d=32768;for(let m=0;m<l.length;m+=d)c+=String.fromCharCode.apply(null,l.subarray(m,m+d));let h=btoa(c);g=await Ri("app_upload_dsn_chunk",{upload_id:r,filename:e.name,chunk_index:a,total_chunks:o,data_b64:h});if(!g||!g.uploading)break}if(g&&(g.job||g.board)){x.uploadingText=null,jt(g);return}x.uploadingText=null,Qe(!1)}catch(err){x.uploadingText=null,x.error="上传失败："+((err&&err.message)||err),Qe(!1)}}function Wd(){let e=document.getElementById("dsn-dropzone"),t=document.getElementById("dsn-file-input");!e||!t||(t.onchange=i=>{i.target.files?.[0]&&Fd(i.target.files[0])},e.ondragover=i=>{i.preventDefault(),e.classList.add("drag-over")},e.ondragleave=()=>e.classList.remove("drag-over"),e.ondrop=i=>{i.preventDefault(),e.classList.remove("drag-over"),i.dataTransfer?.files?.[0]&&Fd(i.dataTransfer.files[0])})}function uS(){Wd();let e=document.getElementById("dsn-dropzone"),t=document.getElementById("dsn-file-input"),i=document.getElementById("btn-pick-file"),n=document.getElementById("btn-input-path");i&&t&&(i.onclick=o=>{o.stopPropagation(),t.click()}),e&&t&&(e.onclick=o=>{o.target.closest("button")||t.click()}),n&&(n.onclick=async o=>{o.stopPropagation();let r=window.prompt("\u8BF7\u8F93\u5165\u672C\u5730\u539F\u7406\u56FE (.DSN / .PrjPcb / .kicad_sch) \u8DEF\u5F84\uFF1A","");if(r&&r.trim()){x.uploadingText="\u6B63\u5728\u89E3\u6790\u539F\u7406\u56FE...",Qe(!1);let a=await Ri("app_load_dsn",{dsn_path:r.trim()});x.uploadingText=null,jt(a)}})}function dS(){Wd();let e=document.getElementById("dsn-dropzone"),t=document.getElementById("dsn-file-input");e&&t&&(e.onclick=ev=>{if(ev.target&&ev.target.closest&&ev.target.closest("[data-history-path], .nt-history-side"))return;t.click()});
 document.querySelectorAll("[data-history-path]").forEach(d=>{d.onclick=ev=>{ev.stopPropagation();NT_HISTORY(d.getAttribute("data-history-path"))}});
 let hb=document.getElementById("btn-history-toggle");hb&&(hb.onclick=ev=>{ev.stopPropagation();x.historyOpen=!x.historyOpen,Qe(!1)});
 window.onclick=ev=>{if(x.historyOpen&&!(ev.target&&ev.target.closest&&ev.target.closest("#nt-history-menu"))){x.historyOpen=!1,Qe(!1)}};let i=document.getElementById("btn-change-dsn");i&&(i.onclick=async()=>{let d=await Ri("app_close_dsn",{});jt(d)}),document.querySelectorAll("[data-filter]").forEach(d=>{d.onclick=()=>{x.filter=d.getAttribute("data-filter"),Qe(!0)}}),document.querySelectorAll("[data-iface-id]").forEach(d=>{d.onclick=async()=>{let h=d.getAttribute("data-iface-id");if(!h)return;x.selectedInterfaceId=h,x.filter="all",x.historyVerify=null;let g=await Ri("app_select_interface",{interface_id:h});jt(g)}});let n=document.getElementById("iface-search-input");n&&(n.oninput=d=>{x.searchQuery=d.target.value;let h=d.target.selectionStart;Qe(!1);let g=document.getElementById("iface-search-input");g&&(g.focus(),g.setSelectionRange(h,h))}),document.querySelectorAll("[data-gpio-lane]").forEach(d=>{d.onclick=()=>{let h=d.getAttribute("data-gpio-lane")||null;x.highlightLaneId=x.highlightLaneId===h?null:h,x.highlightRef=null,Qe(!1)}}),document.querySelectorAll("[data-att-lane]").forEach(d=>{d.onclick=()=>{let h=d.getAttribute("data-att-lane")||"";x.highlightLaneId=h&&x.highlightLaneId!==h?h:null,x.highlightRef=d.getAttribute("data-att-ref")||null,x.selectedDetail=null,Qe(!1)}}),document.querySelectorAll(".sch-clickable").forEach(d=>{d.onclick=h=>{h.stopPropagation(),x.selectedDetail={ref:d.getAttribute("data-ref")||"",val:d.getAttribute("data-val")||"",kind:d.getAttribute("data-kind")||""},Qe(!1)}});let o=document.getElementById("btn-close-detail");o&&(o.onclick=()=>{x.selectedDetail=null,Qe(!1)});let ab=document.getElementById("btn-agent-toggle");ab&&(ab.onclick=()=>{x.agentOpen=!x.agentOpen,Qe(!1)});let ac=document.getElementById("btn-agent-close");ac&&(ac.onclick=()=>{x.agentOpen=!1,Qe(!1)});let r=document.getElementById("btn-zoom-in"),a=document.getElementById("btn-zoom-out"),l=document.getElementById("btn-zoom-fit");r&&(r.onclick=()=>{x.zoom=Math.min(2.5,x.zoom*1.15),On()}),a&&(a.onclick=()=>{x.zoom=Math.max(.3,x.zoom/1.15),On()}),l&&(l.onclick=()=>Vd());let c=document.getElementById("canvas-viewport");if(c){c.onwheel=m=>{m.preventDefault();let v=m.deltaY<0?1.1:.91,b=c.getBoundingClientRect(),_=m.clientX-b.left,C=m.clientY-b.top,T=Math.max(.3,Math.min(2.6,x.zoom*v));x.panX=_-(_-x.panX)/x.zoom*T,x.panY=C-(C-x.panY)/x.zoom*T,x.zoom=T,On()};let d=!1,h=0,g=0;c.onmousedown=m=>{m.button!==0||m.target.closest(".nt-detail-popover, button")||(d=!0,h=m.clientX-x.panX,g=m.clientY-x.panY,c.style.cursor="grabbing")},window.onmousemove=m=>{d&&(x.panX=m.clientX-h,x.panY=m.clientY-g,On())},window.onmouseup=()=>{d&&(d=!1,c&&(c.style.cursor="grab"))}}}async function pS(){if(Qe(!1),Kd)try{ht=new zo({name:"NetTrace",version:"1.1.0"},{autoResize:!1}),ht.ontoolresult=i=>{i?.structuredContent&&jt(i.structuredContent)},ht.onhostcontextchanged=i=>{i.theme&&La(i.theme),i.styles?.variables&&Ua(i.styles.variables)},await Promise.race([ht.connect(),new Promise((_,rej)=>setTimeout(()=>rej(new Error("mcp connect timeout")),4000))]);let t=ht.getHostContext();if(t?.theme&&La(t.theme),t?.styles?.variables&&Ua(t.styles.variables),!x.board){let i=await Ri("app_get_state",{});jt(i)}return}catch(t){console.warn("MCP App handshake fallback to HTTP:",t),ht=null}let e=await Ri("app_get_state",{});jt(e)}pS();})();
