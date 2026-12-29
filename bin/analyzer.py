@@ -217,6 +217,27 @@ def extract_gpio_tag(pin_name: str, net_name: str = "") -> str | None:
     return m.group(1) if m else None
 
 
+def parse_res_ohm(val_str: str) -> float | None:
+    """Parse resistor value strings like '10K-5%', '150K-1%', '0-5%', '22R', '2K2', '4.7K' into ohms."""
+    v = str(val_str or "").strip().upper().replace("Ω", "R")
+    if not v:
+        return None
+    # Take leading token before '-' or whitespace (drop tolerance like -5%)
+    tok = re.split(r"[-\s]", v)[0]
+    m = re.match(r"^(\d+(?:\.\d+)?)([KMR]?)R?$", tok)
+    if m:
+        mult = {"": 1.0, "R": 1.0, "K": 1e3, "M": 1e6}[m.group(2)]
+        return float(m.group(1)) * mult
+    m2 = re.match(r"^(\d+)([KMR])(\d+)$", tok)
+    if m2:
+        mult = {"R": 1.0, "K": 1e3, "M": 1e6}[m2.group(2)]
+        return float(f"{m2.group(1)}.{m2.group(3)}") * mult
+    m3 = re.match(r"^(\d+(?:\.\d+)?)$", tok)
+    if m3:
+        return float(m3.group(1))
+    return None
+
+
 def gpio_linux_number(gpio_tag: str) -> int | None:
     """Linux global GPIO number for Rockchip GPIOx_Yz (bank*32 + group*8 + pin)."""
     m = re.match(r"^GPIO(\d+)_([A-D])(\d+)$", str(gpio_tag or "").upper())
@@ -239,6 +260,8 @@ def clean_soc_pin_display(pin_name: str, net_name: str = "", prefer: str = "") -
         if pref == "EDP" and tc.startswith("EDP_"):
             return tc[:22]
         if pref == "HDMI" and tc.startswith("HDMI_"):
+            return tc[:22]
+        if pref == "DP" and tc.startswith("DP_TX_"):
             return tc[:22]
     f = extract_mux_func(pn, net_name)
     # Prefer clean non-GPIO mux function when it is specific (UART1_TX / PWM1_CH2 / I2C4_SDA)
@@ -1470,6 +1493,8 @@ class SchematicAnalyzer:
                 gnum_tag = extract_gpio_number(sp["pinName"], sp.get("net", "")) or ""
                 csig_up = str(ln.get("connSignal", "")).upper()
                 pref = "EDP" if ("EDP" in csig_up and (ln.get("category") == "diff" or "AUX" in csig_up)) else ""
+                if not pref and "DP_TX_" in str(sp["pinName"]) and ("DP" in csig_up or "DP" in str(ln.get("netRight") or "").upper() or re.search(r"\(D\d[PN]\)", str(ln.get("bridgeLeftPin") or ""))):
+                    pref = "DP"
                 sp["displayName"] = clean_soc_pin_display(sp["pinName"], sp.get("net", ""), pref)
                 sp["muxFunc"] = extract_mux_func(sp["pinName"], sp.get("net", ""))
                 if gnum_tag:
@@ -2306,9 +2331,14 @@ class SchematicAnalyzer:
 
                 if r_role in {"res", "bead", "short"} and len(c_pins) == 2:
                     val_str = comps[ref].get("value", "")
-                    # Skip weak pull-ups/pull-downs (>= 2K) going to power rails; allow series resistors (0Ω, 22Ω, 33Ω, 100Ω, 1K)
+                    # Skip pull-ups/pull-downs AND high-value bias/divider resistors (>2.2K):
+                    # they are DC bias networks, not series signal paths (prevents shorting adjacent control nets together).
                     if self._is_pullup_resistor_to_rail(ref, cur_net, comps, nets):
                         continue
+                    if r_role == "res":
+                        ohms = parse_res_ohm(val_str)
+                        if ohms is not None and ohms > 2200:
+                            continue
                     for op, oinfo in c_pins.items():
                         onet = oinfo.get("net", "")
                         if onet and onet not in visited and not is_ground_net(onet) and onet != "NC":
@@ -3434,12 +3464,18 @@ class SchematicAnalyzer:
             c = {
                 "pin": pn, "pinName": pname, "net": net, "role": role,
                 "gpio": None, "ball": None, "state": "unresolved",
-                "via": [], "shifter": None, "note": "",
+                "via": [], "shifter": None, "note": "", "socDisplay": None, "gpioNum": None,
             }
             tr = self._trace_control_to_soc(net, {ref}, board, visited_pages)
             if tr:
                 c["state"] = "gpio"
-                c["gpio"] = tr["gpioTag"]
+                spn_tr = tr["socPin"].get("pinName", "")
+                snet_tr = tr["socPin"].get("net", "")
+                c["socDisplay"] = clean_soc_pin_display(spn_tr, snet_tr)
+                c["gpio"] = extract_gpio_number(spn_tr, snet_tr) or tr["gpioTag"]
+                gnum_c = extract_gpio_number(spn_tr, snet_tr)
+                if gnum_c:
+                    c["gpioNum"] = gpio_linux_number(gnum_c)
                 c["ball"] = tr["socPin"]["ball"]
                 c["via"] = tr.get("passives", [])
                 c["shifter"] = tr.get("shifter")
@@ -3461,6 +3497,35 @@ class SchematicAnalyzer:
                 fl = self._fixed_level_note(net, board, (ref,))
                 if fl:
                     c["state"], c["note"] = fl
+                else:
+                    # Describe what shares this non-SoC net (external connector, peer IC pins, pull-up resistor)
+                    peers_c = nets.get(net, {})
+                    ext_notes: list[str] = []
+                    conns_n = [cr for cr in peers_c if cr != ref and roles.get(cr) == "connector"]
+                    if conns_n:
+                        ext_notes.append(f"接至外部接口 {conns_n[0]}")
+                    peer_ics: list[str] = []
+                    for cr, cps in peers_c.items():
+                        if cr == ref or roles.get(cr) not in ("bridge_ic", "regulator"):
+                            continue
+                        for cp in cps:
+                            pn_nm = str(comps.get(cr, {}).get("pins", {}).get(cp, {}).get("name") or cp)
+                            peer_ics.append(f"{cr}({pn_nm})")
+                    if peer_ics:
+                        ext_notes.append("共线 " + "/".join(peer_ics[:2]))
+                    for rr, rps in peers_c.items():
+                        if roles.get(rr) != "res" or len(comps.get(rr, {}).get("pins", {})) != 2:
+                            continue
+                        oh_rr = parse_res_ohm(comps[rr].get("value", ""))
+                        other_nets = [oi.get("net", "") for op, oi in comps[rr]["pins"].items() if oi.get("net") != net]
+                        if other_nets:
+                            on_rr = other_nets[0]
+                            deg_rr = sum(len(v) for v in nets.get(on_rr, {}).values())
+                            if is_ground_net(on_rr) and (oh_rr is None or oh_rr >= 1000):
+                                ext_notes.append(f"{rr} 下拉")
+                            elif (is_any_power_net(on_rr, deg_rr) or is_global_power_rail(on_rr, deg_rr)) and (oh_rr is None or oh_rr >= 1000):
+                                ext_notes.append(f"{rr} 上拉")
+                    c["note"] = " · ".join(ext_notes[:3]) or "外部独立网络"
             controls.append(c)
 
         # ---- BSP hints ----
@@ -3477,14 +3542,14 @@ class SchematicAnalyzer:
         for c in controls:
             if c["state"] == "gpio" and c["role"] in ("enable", "reset"):
                 via = f" 经 {c['shifter'].get('label', '')}" if c.get("shifter") else ""
-                notes.append(f"{c['pinName']}（{c['role']}）由 {c['gpio']} ({c['ball']}) 控制{via}，BSP 需配置该 GPIO")
+                notes.append(f"{c['pinName']}（{c['role']}）由 {c['gpio']} (Ball {c['ball']}) 控制{via}，BSP 需配置该 GPIO")
             elif c["state"] == "gpio" and c["role"] == "mode":
                 via = f" 经 {c['shifter'].get('label', '')}" if c.get("shifter") else ""
-                notes.append(f"{c['pinName']}（模式/通道选择）由 {c['gpio']} ({c['ball']}) 控制{via}，BSP 需按接口功能配置该 GPIO")
+                notes.append(f"{c['pinName']}（模式/通道选择）由 {c['gpio']} (Ball {c['ball']}) 控制{via}，BSP 需按接口功能配置该 GPIO")
             elif c["state"] == "gpio" and c["role"] == "irq":
-                notes.append(f"{c['pinName']}（中断）→ {c['gpio']} ({c['ball']})，BSP 需配置中断")
+                notes.append(f"{c['pinName']}（中断）→ {c['gpio']} (Ball {c['ball']})，BSP 需配置中断")
             elif c["state"] == "gpio" and c["role"] == "config":
-                notes.append(f"{c['pinName']}（配置总线）→ {c['gpio']} ({c['ball']})")
+                notes.append(f"{c['pinName']}（配置总线）→ {c['gpio']} (Ball {c['ball']})")
             elif c["state"] in ("fixed_high", "fixed_low"):
                 notes.append(f"{c['pinName']}（{c['role']}）固定电平: {c['note']}")
         # dedupe preserving order
@@ -4074,7 +4139,7 @@ class SchematicAnalyzer:
             via_txt = " + ".join(parts) if parts else "直连"
             relations.append({
                 "gpio": c["gpio"], "ball": c["ball"], "net": c["net"],
-                "from": f"{c['gpio']} ({c['ball']})" if c["ball"] else c["gpio"],
+                "from": f"{c['gpio']} (Ball {c['ball']})" if c["ball"] else c["gpio"],
                 "via": via_txt, "to": c.get("target") or c["net"], "role": role,
                 "roleLabel": self._BSP_ROLE_LABELS.get(role, "控制"),
                 "meaning": self._BSP_ROLE_MEANINGS.get(role, ""),
